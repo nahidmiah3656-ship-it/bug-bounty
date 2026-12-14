@@ -499,7 +499,6 @@ func wireTools(pg *db.DB, domainReg map[string]actool.CoreTool, trafficEnabled .
 						}
 					}
 				}
-				}
 			}
 		}
 		return out
