@@ -3016,5 +3016,8 @@
   "{host}: no address was shown": "{host}: nenhum endereço foi mostrado",
   "{host}: {addresses}": "{host}: {addresses}",
   "Checking this writes the exact host and the addresses already shown. Those rows stay until you withdraw them. The proxy may later connect to a new address for that name. The grant is not limited to the pin's port, and an address looked up after you click is not included.": "Marcar isto grava o host exato e os endereços já mostrados. Essas linhas ficam até serem retiradas. O proxy pode depois ligar a um endereço novo desse nome. A permissão não se limita à porta do pin, e um endereço consultado depois do clique não entra.",
-  "Exact host": "Host exato"
+  "Exact host": "Host exato",
+  "Refresh failed. Showing the previous report.": "Falha ao atualizar. O relatório anterior continua visível.",
+  "Removes the reasoning_content field from assistant messages replayed in chat history (openai format). Enable it for gateways that reject the field on input with 422 extra_forbidden (Mistral, including behind a proxy under a different host); leave it off for DeepSeek-style endpoints, which require the field echoed back verbatim.": "Remove o campo reasoning_content das mensagens do assistente reproduzidas no histórico de chat (formato openai). Ative para gateways que rejeitam o campo na entrada com 422 extra_forbidden (Mistral, inclusive atrás de um proxy com outro host); deixe desativado para endpoints estilo DeepSeek, que exigem o campo devolvido literalmente.",
+  "Strip reasoning on output · reasoning_content": "Remover reasoning da saída · reasoning_content"
 }
