@@ -3,6 +3,8 @@
 package gitpolicy
 
 import (
+	"crypto/rand"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -157,7 +159,9 @@ func readNoFollow(dir, name string) ([]byte, error) {
 		return nil, err
 	}
 	defer unix.Close(fd)
-	ffd, err := unix.Openat(fd, name, unix.O_RDONLY|unix.O_NOFOLLOW, 0)
+	// O_NONBLOCK keeps a FIFO at this name from blocking the open before the
+	// regular-file check below can reject it.
+	ffd, err := unix.Openat(fd, name, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_NONBLOCK, 0)
 	if err != nil {
 		return nil, openErr(err)
 	}
@@ -179,18 +183,68 @@ func writeNoFollow(dir, name string, data []byte) error {
 		return err
 	}
 	defer unix.Close(fd)
-	ffd, err := unix.Openat(fd, name, unix.O_WRONLY|unix.O_TRUNC|unix.O_NOFOLLOW, 0)
-	if err != nil {
+	var st unix.Stat_t
+	if err := unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
 		return openErr(err)
 	}
-	f := os.NewFile(uintptr(ffd), name)
-	defer f.Close()
-	n, err := f.Write(data)
-	if err != nil {
+	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		return fmt.Errorf("%w: %s", ErrSymlink, filepath.Join(dir, name))
+	}
+	if st.Mode&unix.S_IFMT != unix.S_IFREG {
+		return fmt.Errorf("gitpolicy: %s is not a regular file", name)
+	}
+	perm := uint32(st.Mode & 0o7777)
+
+	// Write a sibling temporary file and rename it over the original only
+	// after the full content is on disk, so a failed write cannot truncate the
+	// user's config.
+	tmp := ""
+	ffd := -1
+	for attempt := 0; attempt < 8; attempt++ {
+		var rnd [8]byte
+		if _, err := rand.Read(rnd[:]); err != nil {
+			return err
+		}
+		tmp = "." + name + ".artex-" + hex.EncodeToString(rnd[:])
+		ffd, err = unix.Openat(fd, tmp, unix.O_WRONLY|unix.O_CREAT|unix.O_EXCL|unix.O_NOFOLLOW, perm)
+		if err == nil {
+			break
+		}
+		if !errors.Is(err, unix.EEXIST) {
+			return openErr(err)
+		}
+	}
+	if ffd < 0 {
+		return fmt.Errorf("gitpolicy: could not create a temporary file for %s", name)
+	}
+	cleanup := func() { _ = unix.Unlinkat(fd, tmp, 0) }
+	if err := unix.Fchmod(ffd, perm); err != nil {
+		_ = unix.Close(ffd)
+		cleanup()
 		return err
 	}
-	if n != len(data) {
+	f := os.NewFile(uintptr(ffd), tmp)
+	n, err := f.Write(data)
+	if err != nil || n != len(data) {
+		_ = f.Close()
+		cleanup()
+		if err != nil {
+			return err
+		}
 		return io.ErrShortWrite
+	}
+	if err := f.Sync(); err != nil {
+		_ = f.Close()
+		cleanup()
+		return err
+	}
+	if err := f.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := unix.Renameat(fd, tmp, fd, name); err != nil {
+		cleanup()
+		return err
 	}
 	return nil
 }

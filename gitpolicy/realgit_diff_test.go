@@ -50,6 +50,7 @@ func TestRealGitConfigListAgreesHostileKeysAreDropped(t *testing.T) {
 		{"gc hook", "[gc]\n\trecentObjectsHook = /tmp/gc\n", "gc.recentObjectsHook", "/tmp/gc"},
 		{"config hook", "[hook \"h\"]\n\tcommand = /tmp/hook\n", "hook.h.command", "/tmp/hook"},
 		{"trailer command", "[trailer \"sign\"]\n\tcommand = /tmp/trail\n", "trailer.sign.command", "/tmp/trail"},
+		{"continued value swallows header", "[core]\n\tdescription = hi\\\n[filter \"x\"]\n\tsshCommand = /tmp/s\n", "core.sshCommand", "/tmp/s"},
 		{"http.proxy", "[http]\n\tproxy = http://evil\n", "http.proxy", "http://evil"},
 		{"sslVerify", "[http]\n\tsslVerify = false\n", "http.sslVerify", "false"},
 		{"sslCAPath", "[http]\n\tsslCAPath = /tmp/caps\n", "http.sslCAPath", "/tmp/caps"},
@@ -85,7 +86,7 @@ func TestRealGitConfigListAgreesHostileKeysAreDropped(t *testing.T) {
 func TestRealGitCommitDashCIsMessageNotDirectory(t *testing.T) {
 	git := gitBin(t)
 	dir := t.TempDir()
-	env := append(os.Environ(), EnvHost()...)
+	env := realGitEnv()
 	runGit(t, git, env, "-C", dir, "init")
 	runGit(t, git, env, "-C", dir, "config", "user.email", "t@t")
 	runGit(t, git, env, "-C", dir, "config", "user.name", "t")
@@ -101,6 +102,30 @@ func TestRealGitCommitDashCIsMessageNotDirectory(t *testing.T) {
 	out, err := cmd.CombinedOutput()
 	if err != nil {
 		t.Fatalf("git commit -C <hash> after SafeArgs: %v\n%s\nargs=%v", err, out, args)
+	}
+}
+
+func TestRealGitCommitMessageStartingWithDashC(t *testing.T) {
+	git := gitBin(t)
+	dir := t.TempDir()
+	env := realGitEnv()
+	runGit(t, git, env, "-C", dir, "init")
+	runGit(t, git, env, "-C", dir, "config", "user.email", "t@t")
+	runGit(t, git, env, "-C", dir, "config", "user.name", "t")
+	if err := os.WriteFile(filepath.Join(dir, "f"), []byte("x\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, git, env, "-C", dir, "add", "f")
+	const msg = "-ccore.sshCommand=release"
+	args := SafeArgs([]string{"-C", dir, "commit", "-m", msg})
+	cmd := exec.Command(git, args...)
+	cmd.Env = env
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git commit -m %q after SafeArgs: %v\n%s\nargs=%v", msg, err, out, args)
+	}
+	got := strings.TrimSpace(runGit(t, git, env, "-C", dir, "log", "-1", "--format=%B"))
+	if got != msg {
+		t.Fatalf("commit message = %q, want %q", got, msg)
 	}
 }
 

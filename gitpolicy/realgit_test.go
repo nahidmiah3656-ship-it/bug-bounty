@@ -19,6 +19,24 @@ func gitBin(t *testing.T) string {
 	return bin
 }
 
+// realGitEnv returns the process environment with repository-selection
+// variables removed, so a test running inside a hook or another repository
+// targets only its own temp directory.
+func realGitEnv() []string {
+	env := os.Environ()
+	out := make([]string, 0, len(env)+16)
+	for _, kv := range env {
+		name, _, _ := strings.Cut(kv, "=")
+		switch name {
+		case "GIT_DIR", "GIT_WORK_TREE", "GIT_INDEX_FILE", "GIT_COMMON_DIR",
+			"GIT_OBJECT_DIRECTORY", "GIT_ALTERNATE_OBJECT_DIRECTORIES":
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, EnvHost()...)
+}
+
 func runGit(t *testing.T, git string, env []string, args ...string) string {
 	t.Helper()
 	cmd := exec.Command(git, args...)
@@ -33,7 +51,7 @@ func runGit(t *testing.T, git string, env []string, args ...string) string {
 func TestRealGitStatusWithSafeArgs(t *testing.T) {
 	git := gitBin(t)
 	dir := t.TempDir()
-	env := append(os.Environ(), EnvHost()...)
+	env := realGitEnv()
 	runGit(t, git, env, "-C", dir, "init")
 	cfg := filepath.Join(dir, ".git", "config")
 	body, err := os.ReadFile(cfg)
@@ -62,7 +80,7 @@ func TestRealGitStatusWithSafeArgs(t *testing.T) {
 func TestRealGitUploadPackWithSafeArgs(t *testing.T) {
 	git := gitBin(t)
 	dir := t.TempDir()
-	env := append(os.Environ(), EnvHost()...)
+	env := realGitEnv()
 	runGit(t, git, env, "-C", dir, "init")
 	runGit(t, git, env, "-C", dir, "config", "user.email", "t@t")
 	runGit(t, git, env, "-C", dir, "config", "user.name", "t")

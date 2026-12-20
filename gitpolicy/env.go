@@ -1,11 +1,13 @@
 package gitpolicy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Env is the override set for the worker container. hooksPath points at an
@@ -13,16 +15,37 @@ import (
 // GIT_CONFIG_NOSYSTEM keep $HOME/.gitconfig and /etc/gitconfig from running.
 func Env() []string { return gitEnv(NoHooksDir) }
 
-// EnvHost is Env with a host-side empty hooks directory. The worker image path
-// is not created on the panel, so EnvHost makes one under the temp directory.
-func EnvHost() []string {
-	dir := hostNoHooksDir()
-	_ = os.MkdirAll(dir, 0o700)
-	return gitEnv(dir)
+// EnvFingerprint identifies the exact override set Env installs in a worker.
+// Sandboxes record it so a runner whose Env changed replaces a stale worker
+// instead of reusing one that lacks the current Git protections.
+func EnvFingerprint() string {
+	h := sha256.New()
+	for _, kv := range Env() {
+		h.Write([]byte(kv))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8])
 }
 
-func hostNoHooksDir() string {
-	return filepath.Join(os.TempDir(), "artex-no-hooks")
+// EnvHost is Env with a host-side empty hooks directory. The worker image path
+// is not created on the panel, so EnvHost creates one private directory per
+// process. If that fails, core.hooksPath points at a non-directory and no hook
+// can run.
+func EnvHost() []string {
+	hostHooks.once.Do(func() {
+		dir, err := os.MkdirTemp("", "artex-no-hooks-")
+		if err != nil {
+			hostHooks.path = nullConfig()
+			return
+		}
+		hostHooks.path = dir
+	})
+	return gitEnv(hostHooks.path)
+}
+
+var hostHooks struct {
+	once sync.Once
+	path string
 }
 
 func gitEnv(hooksPath string) []string {

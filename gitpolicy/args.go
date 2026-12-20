@@ -76,25 +76,26 @@ func SafeArgs(args []string) []string {
 	filtered := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		a := args[i]
+		beforeCmd := i < cmdIdx
 		afterCmd := cmdIdx < len(args) && i > cmdIdx
 		switch {
 		case a == "--":
 			filtered = append(filtered, args[i:]...)
 			i = len(args)
 			continue
-		case a == "-c" && i+1 < len(args):
+		case beforeCmd && a == "-c" && i+1 < len(args):
 			if hostileOverride(args[i+1]) {
 				i++
 				continue
 			}
-		case strings.HasPrefix(a, "-c") && len(a) > 2 && hostileOverride(a[2:]):
+		case beforeCmd && strings.HasPrefix(a, "-c") && len(a) > 2 && hostileOverride(a[2:]):
 			continue
-		case a == "--config-env" && i+1 < len(args):
+		case beforeCmd && a == "--config-env" && i+1 < len(args):
 			if hostileOverride(args[i+1]) {
 				i++
 				continue
 			}
-		case strings.HasPrefix(a, "--config-env=") && hostileOverride(strings.TrimPrefix(a, "--config-env=")):
+		case beforeCmd && strings.HasPrefix(a, "--config-env=") && hostileOverride(strings.TrimPrefix(a, "--config-env=")):
 			continue
 		case afterCmd && (cmd == "clone" || cmd == "init") && a == "--config" && i+1 < len(args):
 			if hostileOverride(args[i+1]) {
@@ -102,6 +103,13 @@ func SafeArgs(args []string) []string {
 				continue
 			}
 		case afterCmd && (cmd == "clone" || cmd == "init") && strings.HasPrefix(a, "--config=") && hostileOverride(strings.TrimPrefix(a, "--config=")):
+			continue
+		case afterCmd && cmd == "clone" && a == "-c" && i+1 < len(args):
+			if hostileOverride(args[i+1]) {
+				i++
+				continue
+			}
+		case afterCmd && cmd == "clone" && strings.HasPrefix(a, "-c") && len(a) > 2 && hostileOverride(a[2:]):
 			continue
 		}
 		filtered = append(filtered, a)

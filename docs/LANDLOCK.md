@@ -338,7 +338,11 @@ tasks' workers at their next command on both backends: each worker records the
 mode it was created with (a Docker label, a Kubernetes annotation), and the
 runner replaces a worker created under a different mode, because its background
 processes and interactive tmux sessions were started under the old policy.
-`/workspace` is the volume and survives.
+Workers also record a fingerprint of the Git override environment they were
+started with (`artex.git_env`); a worker created by a runner that injected a
+different set of Git overrides, including one that predates the marker, is
+replaced the same way so it never runs commands without the current Git
+protections. `/workspace` is the volume and survives.
 
 1. Update `artex-worker`, `artex-runner` and `artex-egress-proxy` together as
    described in [SANDBOX.md](SANDBOX.md). For releases with #1506, update
@@ -351,11 +355,11 @@ processes and interactive tmux sessions were started under the old policy.
    annotation, and a new runner against the previous chart would have its worker
    pods rejected by the API server.
 2. Existing workers are replaced automatically at their task's next command: a
-   worker created before the mode was recorded (or by another mode) is not
-   reusable, and `/workspace` survives the replacement. A task's interactive
-   sessions end with the old worker, which is the point: they were started under
-   the old policy. Manual container cleanup is only needed if an operator wants
-   to drop running background work immediately.
+   worker created before the mode or Git environment was recorded (or with a
+   different one) is not reusable, and `/workspace` survives the replacement. A
+   task's interactive sessions end with the old worker, which is the point: they
+   were started under the old policy. Manual container cleanup is only needed if
+   an operator wants to drop running background work immediately.
 3. Check the runner's startup log for its mode and host ABI. Releases with
    #1398 also report `landlock_abi` and `landlock_mode` in `GET /v1/health`.
    Choose `enforce` (default), `required` or `off` for the host.

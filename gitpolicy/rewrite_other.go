@@ -4,6 +4,7 @@ package gitpolicy
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
@@ -109,7 +110,44 @@ func writeNoFollow(dir, name string, data []byte) error {
 	if fi.Mode()&os.ModeSymlink != 0 {
 		return fmt.Errorf("%w: %s", ErrSymlink, p)
 	}
-	return os.WriteFile(p, data, fi.Mode().Perm())
+	if !fi.Mode().IsRegular() {
+		return fmt.Errorf("gitpolicy: %s is not a regular file", name)
+	}
+	// Replace the file only after the temporary sibling is complete, so a
+	// failed write cannot truncate the original config.
+	tmp, err := os.CreateTemp(dir, "."+name+".artex-*")
+	if err != nil {
+		return err
+	}
+	tmpName := tmp.Name()
+	cleanup := func() { _ = os.Remove(tmpName) }
+	if n, err := tmp.Write(data); err != nil || n != len(data) {
+		_ = tmp.Close()
+		cleanup()
+		if err != nil {
+			return err
+		}
+		return io.ErrShortWrite
+	}
+	if err := tmp.Chmod(fi.Mode().Perm()); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Sync(); err != nil {
+		_ = tmp.Close()
+		cleanup()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		cleanup()
+		return err
+	}
+	if err := os.Rename(tmpName, p); err != nil {
+		cleanup()
+		return err
+	}
+	return nil
 }
 
 func disableHooks(gitDir string) (bool, error) {

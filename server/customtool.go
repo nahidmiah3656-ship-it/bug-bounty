@@ -647,7 +647,7 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 			}
 		}
 	} else {
-		if nerr := gitpolicy.NeutralizePython(workDir, spec.Code, sessionEnv); nerr != nil {
+		if _, _, nerr := gitpolicy.NeutralizePython(workDir, spec.Code, sessionEnv); nerr != nil {
 			return actool.Errorf("Error: git config in the working directory could not be neutralized: " + nerr.Error()), nil
 		}
 		sessionEnv = append(append([]string{}, sessionEnv...), gitpolicy.EnvHost()...)

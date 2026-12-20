@@ -47,99 +47,105 @@ func NeutralizeConfig(in string) (out string, removed []string) {
 func neutralizeLines(lines []string, grow int) (out string, removed []string) {
 	var b strings.Builder
 	b.Grow(grow)
-	section, subsection := "", ""
-	dropSection := false
-	dropCont := false
+	var st configState
 	for i := 0; i < len(lines); i++ {
-		line := lines[i]
-		if logical, span := logicalSpan(lines, i); span > 1 && !isSectionLine(logical) {
-			key, raw, ok := parseKey(strings.TrimRight(logical, "\r"))
-			if ok && (dropSection || dropKey(section, subsection, key, valueOf(raw))) {
-				removed = append(removed, qualified(section, subsection, key))
-				i += span - 1
-				dropCont = false
-				continue
-			}
-		}
-		for _, piece := range splitSectionsOnLine(line) {
-			if header, rest, sec, sub, ok := parseSectionLine(piece); ok {
-				section, subsection = sec, sub
-				dropCont = false
-				dropSection = sec == "alias" || sec == "include" || sec == "includeif"
-				if dropSection {
-					if rest != "" {
-						if key, _, kok := parseKey(rest); kok {
-							removed = append(removed, qualified(sec, sub, key))
-						}
-					}
-					continue
-				}
-				if rest != "" {
-					if key, _, kok := parseKey(rest); kok && dropKey(sec, sub, key, valueOf(rest)) {
-						removed = append(removed, qualified(sec, sub, key))
-						b.WriteString(header)
-						b.WriteByte('\n')
-						continue
-					}
-				}
-				b.WriteString(strings.TrimRight(piece, "\r"))
+		logical, span := logicalSpan(lines, i)
+		emit, dropped := neutralizeLogical(strings.TrimRight(logical, "\r"), &st, &removed)
+		if !dropped && len(emit) > 0 {
+			// Keep benign physical lines, including their continuations,
+			// byte-for-byte so a rewrite does not reformat user config.
+			for j := i; j < i+span; j++ {
+				b.WriteString(strings.TrimRight(lines[j], "\r"))
 				b.WriteByte('\n')
-				continue
 			}
-			if dropSection {
-				if key, _, kok := parseKey(strings.TrimRight(piece, "\r")); kok {
-					removed = append(removed, qualified(section, subsection, key))
-				}
-				continue
+		} else {
+			for _, piece := range emit {
+				b.WriteString(piece)
+				b.WriteByte('\n')
 			}
-			if dropCont && isContinuation(piece) {
-				dropCont = continued(piece)
-				continue
-			}
-			dropCont = false
-			key, raw, ok := parseKey(strings.TrimRight(piece, "\r"))
-			if ok && dropKey(section, subsection, key, valueOf(raw)) {
-				removed = append(removed, qualified(section, subsection, key))
-				dropCont = continued(piece)
-				continue
-			}
-			b.WriteString(strings.TrimRight(piece, "\r"))
-			b.WriteByte('\n')
 		}
+		i += span - 1
 	}
 	return b.String(), removed
 }
 
-func isSectionLine(line string) bool {
-	_, _, _, _, ok := parseSectionLine(strings.TrimSpace(line))
-	return ok
+// configState is the section context carried between logical lines.
+type configState struct {
+	section, subsection string
+	dropSection         bool
 }
 
+// neutralizeLogical parses one logical line (with backslash continuations
+// already joined). Git treats the joined text as a single line, so a section
+// header on a continuation line is part of the previous value, not a header.
+// dropped reports whether any part of the line was removed; when it is false
+// the caller can keep the original physical lines.
+func neutralizeLogical(line string, st *configState, removed *[]string) (emit []string, dropped bool) {
+	for _, piece := range splitSectionsOnLine(line) {
+		if header, rest, sec, sub, ok := parseSectionLine(piece); ok {
+			st.section, st.subsection = sec, sub
+			st.dropSection = sec == "alias" || sec == "include" || sec == "includeif"
+			if st.dropSection {
+				dropped = true
+				if rest != "" {
+					if key, _, kok := parseKey(rest); kok {
+						*removed = append(*removed, qualified(sec, sub, key))
+					}
+				}
+				continue
+			}
+			if rest != "" {
+				if key, raw, kok := parseKey(rest); kok && dropKey(sec, sub, key, valueOf(raw)) {
+					*removed = append(*removed, qualified(sec, sub, key))
+					dropped = true
+					emit = append(emit, header)
+					continue
+				}
+			}
+			emit = append(emit, piece)
+			continue
+		}
+		if st.dropSection {
+			dropped = true
+			if key, _, kok := parseKey(piece); kok {
+				*removed = append(*removed, qualified(st.section, st.subsection, key))
+			}
+			continue
+		}
+		key, raw, ok := parseKey(piece)
+		if ok && dropKey(st.section, st.subsection, key, valueOf(raw)) {
+			*removed = append(*removed, qualified(st.section, st.subsection, key))
+			dropped = true
+			continue
+		}
+		emit = append(emit, piece)
+	}
+	return emit, dropped
+}
+
+// logicalSpan joins the physical lines Git reads as one logical line. The
+// joined value is built once so a long continuation chain is linear.
 func logicalSpan(lines []string, i int) (logical string, span int) {
-	logical = strings.TrimRight(lines[i], "\r")
+	first := strings.TrimRight(lines[i], "\r")
+	cont, quote := continued(first, false)
+	if !cont || i+1 >= len(lines) {
+		return first, 1
+	}
+	buf := append([]byte(nil), first[:len(first)-1]...)
 	span = 1
-	for canContinue(logical) && i+span < len(lines) {
-		trimmed := strings.TrimRight(logical, " \t")
-		if !strings.HasSuffix(trimmed, `\`) {
+	for cont && i+span < len(lines) {
+		raw := strings.TrimRight(lines[i+span], "\r")
+		buf = append(buf, raw...)
+		span++
+		if i+span >= len(lines) {
 			break
 		}
-		next := strings.TrimRight(lines[i+span], "\r")
-		next = strings.TrimLeft(next, " \t")
-		logical = trimmed[:len(trimmed)-1] + next
-		span++
+		cont, quote = continued(raw, quote)
+		if cont {
+			buf = buf[:len(buf)-1]
+		}
 	}
-	return logical, span
-}
-
-func canContinue(line string) bool {
-	if !continued(line) {
-		return false
-	}
-	t := strings.TrimSpace(line)
-	if t == "" || t[0] == '#' || t[0] == ';' {
-		return false
-	}
-	return true
+	return string(buf), span
 }
 
 func configLines(in string) []string {
@@ -345,10 +351,27 @@ func parseKey(line string) (key, raw string, ok bool) {
 	return key, t, true
 }
 
-func isContinuation(line string) bool {
-	return len(line) > 0 && (line[0] == ' ' || line[0] == '\t')
-}
-
-func continued(line string) bool {
-	return strings.HasSuffix(strings.TrimRight(line, " \t\r"), `\`)
+// continued reports whether a physical line ends in an unescaped backslash
+// that is not inside a comment. It also returns the quote state carried into
+// the next physical line when a quoted continuation is joined.
+func continued(line string, quote bool) (bool, bool) {
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		switch c {
+		case '\\':
+			escaped = true
+		case '"':
+			quote = !quote
+		case '#', ';':
+			if !quote {
+				return false, quote
+			}
+		}
+	}
+	return escaped, quote
 }
