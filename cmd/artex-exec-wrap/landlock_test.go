@@ -156,7 +156,16 @@ func TestShellCommandUsesParsedArgv(t *testing.T) {
 		{[]string{"bash", "-o", "pipefail", "-c", "cd repo"}, "cd repo"},
 		{[]string{"sh", "--norc", "-c", "git status"}, "git status"},
 		{[]string{"bash", "script.sh", "-c", "ignored"}, ""},
+		{[]string{"echo", "bash", "-c", "cd /workspace/other"}, ""},
+		{[]string{"printf", "%s", "sh", "-c", "cd repo"}, ""},
 		{[]string{"ssh", "host"}, ""},
+		{[]string{"env", "-i", "TERM=xterm", "bash", "-c", "cd repo"}, "cd repo"},
+		{[]string{"exec", "-a", "shell", "bash", "-c", "cd repo"}, "cd repo"},
+		{[]string{"nohup", "sh", "-c", "cd repo"}, "cd repo"},
+		{[]string{"setsid", "--fork", "bash", "-c", "cd repo"}, "cd repo"},
+		{[]string{"timeout", "--preserve-status", "-s", "TERM", "5s", "bash", "-c", "cd repo"}, "cd repo"},
+		{[]string{"nice", "-n", "5", "sh", "-c", "cd repo"}, "cd repo"},
+		{[]string{"timeout", "5s", "echo", "bash", "-c", "cd repo"}, ""},
 	}
 	for _, tc := range cases {
 		if got := shellCommand(tc.argv); got != tc.want {

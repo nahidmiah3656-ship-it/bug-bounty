@@ -48,6 +48,8 @@ func TestRunsGitParsesShellQuoting(t *testing.T) {
 		{`/usr/bin/artex-git status`, true},
 		{`git status | cat`, true},
 		{`cd repo && git status`, false},
+		{`unused() { git status; }; printf '%s\n' 'ARTEX_INCIDENT'`, false},
+		{`unused() { git status; }; git status`, true},
 	} {
 		if got := RunsGit(tc.cmd); got != tc.want {
 			t.Errorf("RunsGit(%q) = %v, want %v", tc.cmd, got, tc.want)

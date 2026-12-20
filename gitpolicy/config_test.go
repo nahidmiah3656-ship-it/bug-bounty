@@ -88,6 +88,17 @@ func TestSafeArgsInsertsOverridesBeforeSubcommand(t *testing.T) {
 	if strings.Contains(ct, "sshCommand") || strings.Contains(ct, "credential.helper=x") || strings.Contains(ct, "ext::") {
 		t.Fatalf("clone --config kept a hostile key: %q", ct)
 	}
+	clone = SafeArgs([]string{
+		"clone", "-c", "core.sshCommand=evil", "-ccredential.helper=x",
+		"-c", "user.name=Ada", "url",
+	})
+	ct = strings.Join(clone, " ")
+	if strings.Contains(ct, "sshCommand") || strings.Contains(ct, "credential.helper=x") {
+		t.Fatalf("clone -c kept a hostile key: %q", ct)
+	}
+	if !strings.Contains(ct, "user.name=Ada") {
+		t.Fatalf("clone -c dropped a benign key: %q", ct)
+	}
 	for _, env := range [][]string{Env(), EnvHost()} {
 		joined := strings.Join(env, "\n")
 		if strings.Contains(joined, "diff.external") || strings.Contains(joined, "sshCommand") {
@@ -254,7 +265,7 @@ func TestDockerfilePointsPublicGitAtTheWrapper(t *testing.T) {
 func TestContinuedValueIsJoinedBeforeTheDrop(t *testing.T) {
 	in := "[remote \"origin\"]\n" +
 		"\turl = ex\\\n" +
-		"\tt::/bin/sh\n" +
+		"t::/bin/sh\n" +
 		"\tfetch = +refs/heads/*:refs/remotes/origin/*\n" +
 		"\turl = https://ex\\\n" +
 		"ample.com\n"
@@ -267,6 +278,40 @@ func TestContinuedValueIsJoinedBeforeTheDrop(t *testing.T) {
 	}
 	if !contains(removed, "remote.origin.url") {
 		t.Fatalf("removed %v", removed)
+	}
+}
+
+func TestContinuationPreservesIndentation(t *testing.T) {
+	in := "[remote \"origin\"]\n" +
+		"\turl = ex\\\n" +
+		"\t  t::/bin/sh\n"
+	out, removed := NeutralizeConfig(in)
+	if !strings.Contains(out, "\t  t::/bin/sh") {
+		t.Fatalf("continuation indentation was lost:\n%s", out)
+	}
+	if contains(removed, "remote.origin.url") {
+		t.Fatalf("indented value was treated as ext:: after whitespace was stripped: %v", removed)
+	}
+}
+
+func TestContinuedRecordsPreservePhysicalLayout(t *testing.T) {
+	in := "[core] sshCommand = /tmp/helper\\\n-v\n"
+	out, removed := NeutralizeConfig(in)
+	if out != "[core]\n" || !contains(removed, "core.sshcommand") {
+		t.Fatalf("same-line continued removal = %q, %v", out, removed)
+	}
+
+	in = "[core]\n" +
+		"\tdescription = hello\\\n" +
+		"\n" +
+		"\tother = world\n" +
+		"\tsshCommand = evil\n"
+	out, removed = NeutralizeConfig(in)
+	if !strings.Contains(out, "\tdescription = hello\\\n\n") || !strings.Contains(out, "\tother = world\n") {
+		t.Fatalf("retained continued record changed:\n%s", out)
+	}
+	if strings.Contains(out, "sshCommand") || !contains(removed, "core.sshcommand") {
+		t.Fatalf("unrelated hostile key survived: %q, %v", out, removed)
 	}
 }
 
@@ -301,6 +346,44 @@ func TestLongContinuationChainIsOneValue(t *testing.T) {
 	}
 	if !contains(removed, "core.sshcommand") {
 		t.Fatalf("removed %v", removed)
+	}
+}
+
+func TestContinuationIgnoresCommentsAndEscapedBackslashes(t *testing.T) {
+	cases := []struct {
+		name string
+		in   string
+	}{
+		{
+			"hash comment",
+			"[core]\n\tdescription = hi # comment\\\n\tsshCommand = evil\n",
+		},
+		{
+			"semicolon comment",
+			"[core]\n\tdescription = hi ; comment\\\n\tsshCommand = evil\n",
+		},
+		{
+			"escaped backslash",
+			"[core]\n\tdescription = hi\\\\\n\tsshCommand = evil\n",
+		},
+		{
+			"quoted continuation keeps comment markers quoted",
+			"[core]\n\tdescription = \"hi\\\n\t# still quoted\\\n\tthere\"\n\tsshCommand = evil\n",
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, removed := NeutralizeConfig(tc.in)
+			if strings.Contains(out, "sshCommand") {
+				t.Fatalf("continuation hid sshCommand:\n%s", out)
+			}
+			if !contains(removed, "core.sshcommand") {
+				t.Fatalf("removed %v", removed)
+			}
+			if !strings.Contains(out, "description") {
+				t.Fatalf("benign description was removed:\n%s", out)
+			}
+		})
 	}
 }
 

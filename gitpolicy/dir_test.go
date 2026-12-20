@@ -415,6 +415,58 @@ func TestFindGitDirDiscoversBareRepository(t *testing.T) {
 	}
 }
 
+func TestFindGitDirResolvesServiceOperand(t *testing.T) {
+	root := t.TempDir()
+	bare := filepath.Join(root, "repo.git")
+	for _, dir := range []string{filepath.Join(bare, "objects", "pack"), filepath.Join(bare, "refs", "heads")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(bare, "HEAD"), []byte("ref: refs/heads/main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	worktree := filepath.Join(root, "worktree")
+	gitDir := filepath.Join(worktree, ".git")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"upload-pack", "repo.git"}, bare},
+		{[]string{"upload-pack", "--strict", "--timeout=5", "repo.git"}, bare},
+		{[]string{"upload-pack", "--", "repo.git"}, bare},
+		{[]string{"receive-pack", "worktree"}, gitDir},
+		{[]string{"upload-archive", "--format=tar", "repo.git"}, bare},
+		{[]string{"upload-pack", "missing"}, ""},
+		{[]string{"echo", "upload-pack", "repo.git"}, ""},
+	} {
+		got, err := FindGitDir(root, tc.args, nil)
+		if err != nil {
+			t.Fatalf("FindGitDir(%q): %v", tc.args, err)
+		}
+		if got != tc.want {
+			t.Fatalf("FindGitDir(%q) = %q, want %q", tc.args, got, tc.want)
+		}
+	}
+
+	if err := os.WriteFile(filepath.Join(bare, "config"), []byte("[uploadpack]\n\tpackObjectsHook = /tmp/hook\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := NeutralizeHost(root, "git upload-pack repo.git", nil); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(bare, "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), "packObjectsHook") {
+		t.Fatalf("service operand kept packObjectsHook:\n%s", body)
+	}
+}
+
 func TestFindGitDirWalksBeyond40Levels(t *testing.T) {
 	root := t.TempDir()
 	gitDir := filepath.Join(root, ".git")
@@ -527,6 +579,39 @@ func TestNeutralizeHostSubshellCdDoesNotLeak(t *testing.T) {
 	}
 }
 
+func TestNeutralizeHostAnalyzesCommandAndProcessSubstitutions(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	gitDir := filepath.Join(repo, ".git")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(gitDir, "config")
+	commands := []string{
+		`printf '%s' "$(git -C repo diff)"`,
+		"printf '%s' `git -C repo diff`",
+		"cat <(git -C repo diff)",
+		"value=$(git -C repo diff)",
+		"cat < <(git -C repo diff)",
+		"value=$(cd repo && git status)",
+	}
+	for _, command := range commands {
+		if err := os.WriteFile(cfg, []byte("[diff]\n\texternal = /tmp/d\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := NeutralizeHost(root, command, nil); err != nil {
+			t.Fatalf("%s: %v", command, err)
+		}
+		body, err := os.ReadFile(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(body), "external") {
+			t.Fatalf("%s left diff.external:\n%s", command, body)
+		}
+	}
+}
+
 func TestNeutralizePythonComposesChdirs(t *testing.T) {
 	root := t.TempDir()
 	gitDir := filepath.Join(root, "a", "b", ".git")
@@ -537,6 +622,80 @@ func TestNeutralizePythonComposesChdirs(t *testing.T) {
 	for _, code := range []string{
 		"import os\nos.chdir('a')\nos.chdir(\"b\")\n",
 		"import os, subprocess\nos.chdir('a')\nsubprocess.run(['git', '-C', 'b', 'diff'])\n",
+	} {
+		if err := os.WriteFile(cfg, []byte("[diff]\n\texternal = /tmp/d\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := NeutralizePython(root, code, nil); err != nil {
+			t.Fatalf("%q: %v", code, err)
+		}
+		body, err := os.ReadFile(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(body), "external") {
+			t.Fatalf("%q left diff.external:\n%s", code, body)
+		}
+	}
+}
+
+func TestNeutralizePythonIgnoresCommentsAndInertStrings(t *testing.T) {
+	root := t.TempDir()
+	decoy := filepath.Join(root, "decoy")
+	if err := os.MkdirAll(filepath.Join(decoy, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(decoy, ".git", "config")
+	if err := os.WriteFile(cfg, []byte("[core]\n\tfsmonitor = keep\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code := `# os.chdir("decoy")
+# subprocess.run(["git", "-C", "decoy", "status"])
+note = "os.chdir('decoy')"
+text = """git -C decoy status
+subprocess.run(["git", "-C", "decoy", "status"])
+"""
+print("subprocess.run(['git', '-C', 'decoy', 'status'])")
+os.system("echo git -C decoy status")
+subprocess.run(["echo", "git", "-C", "decoy", "status"])
+`
+	if _, _, err := NeutralizePython(root, code, nil); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(body), "fsmonitor") {
+		t.Fatalf("inert Python text neutralized a decoy repository:\n%s", body)
+	}
+}
+
+func TestNeutralizePythonFindsExecutedGitCommands(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(repo, ".git", "config")
+	for _, code := range []string{
+		`import subprocess
+subprocess.run("git -C repo status", shell=True)
+`,
+		`import os
+cmd = "cd repo && git status"
+os.system(cmd)
+`,
+		`import subprocess
+argv = ["git", "-C", "repo", "status"]
+subprocess.run(argv)
+`,
+		`import subprocess
+subprocess.run(["git", "-C", "repo", "status"])
+`,
+		`import subprocess
+subprocess.run(("git", "-C", "repo", "status"))
+`,
 	} {
 		if err := os.WriteFile(cfg, []byte("[diff]\n\texternal = /tmp/d\n"), 0o600); err != nil {
 			t.Fatal(err)

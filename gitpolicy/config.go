@@ -3,7 +3,6 @@
 package gitpolicy
 
 import (
-	"bytes"
 	"errors"
 	"strings"
 )
@@ -128,33 +127,25 @@ func neutralizeLogical(line string, st *configState, removed *[]string) (emit []
 // joined value is built once so a long continuation chain is linear.
 func logicalSpan(lines []string, i int) (logical string, span int) {
 	first := strings.TrimRight(lines[i], "\r")
-	if !canContinue(first) || i+1 >= len(lines) {
+	cont, quote := continued(first, false)
+	if !cont || i+1 >= len(lines) {
 		return first, 1
 	}
-	buf := []byte(first)
+	buf := append([]byte(nil), first[:len(first)-1]...)
 	span = 1
-	for {
-		trimmed := bytes.TrimRight(buf, " \t")
-		if len(trimmed) == 0 || trimmed[len(trimmed)-1] != '\\' || i+span >= len(lines) {
+	for cont && i+span < len(lines) {
+		raw := strings.TrimRight(lines[i+span], "\r")
+		buf = append(buf, raw...)
+		span++
+		if i+span >= len(lines) {
 			break
 		}
-		next := strings.TrimRight(lines[i+span], "\r")
-		next = strings.TrimLeft(next, " \t")
-		buf = append(trimmed[:len(trimmed)-1], next...)
-		span++
+		cont, quote = continued(raw, quote)
+		if cont {
+			buf = buf[:len(buf)-1]
+		}
 	}
 	return string(buf), span
-}
-
-func canContinue(line string) bool {
-	if !continued(line) {
-		return false
-	}
-	t := strings.TrimSpace(line)
-	if t == "" || t[0] == '#' || t[0] == ';' {
-		return false
-	}
-	return true
 }
 
 func configLines(in string) []string {
@@ -360,6 +351,27 @@ func parseKey(line string) (key, raw string, ok bool) {
 	return key, t, true
 }
 
-func continued(line string) bool {
-	return strings.HasSuffix(strings.TrimRight(line, " \t\r"), `\`)
+// continued reports whether a physical line ends in an unescaped backslash
+// that is not inside a comment. It also returns the quote state carried into
+// the next physical line when a quoted continuation is joined.
+func continued(line string, quote bool) (bool, bool) {
+	escaped := false
+	for i := 0; i < len(line); i++ {
+		c := line[i]
+		if escaped {
+			escaped = false
+			continue
+		}
+		switch c {
+		case '\\':
+			escaped = true
+		case '"':
+			quote = !quote
+		case '#', ';':
+			if !quote {
+				return false, quote
+			}
+		}
+	}
+	return escaped, quote
 }

@@ -2,6 +2,8 @@ package gitpolicy
 
 import (
 	"os"
+	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -58,6 +60,56 @@ func TestHostileOverrideReadsExtURLValue(t *testing.T) {
 			t.Fatalf("protocol.ext.allow=%q, want never", p[1])
 		}
 	}
+}
+
+func TestHostileTableDropsExternalToolPaths(t *testing.T) {
+	for _, key := range []string{
+		"difftool.vimdiff.path=./payload",
+		"mergetool.vimdiff.path=./payload",
+	} {
+		if !hostileOverride(key) {
+			t.Errorf("external tool path was kept: %s", key)
+		}
+	}
+}
+
+func TestEnvHostUsesPrivateRandomHooksDirectory(t *testing.T) {
+	path := envHostHooksPath(t, EnvHost())
+	if path == "" || path == filepath.Join(os.TempDir(), "artex-no-hooks") {
+		t.Fatalf("EnvHost hooks path = %q", path)
+	}
+	if again := envHostHooksPath(t, EnvHost()); again != path {
+		t.Fatalf("EnvHost changed hooks path from %q to %q", path, again)
+	}
+	info, err := os.Stat(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !info.IsDir() {
+		t.Fatalf("EnvHost hooks path %q is not a directory", path)
+	}
+	if runtime.GOOS != "windows" && info.Mode().Perm()&0o077 != 0 {
+		t.Fatalf("EnvHost hooks directory mode = %o, want private", info.Mode().Perm())
+	}
+}
+
+func envHostHooksPath(t *testing.T, env []string) string {
+	t.Helper()
+	for _, kv := range env {
+		name, value, ok := strings.Cut(kv, "=")
+		if !ok || !strings.HasPrefix(name, "GIT_CONFIG_KEY_") || value != "core.hooksPath" {
+			continue
+		}
+		suffix := strings.TrimPrefix(name, "GIT_CONFIG_KEY_")
+		want := "GIT_CONFIG_VALUE_" + suffix + "="
+		for _, pair := range env {
+			if strings.HasPrefix(pair, want) {
+				return strings.TrimPrefix(pair, want)
+			}
+		}
+	}
+	t.Fatal("EnvHost has no core.hooksPath override")
+	return ""
 }
 
 func TestAdmissionYAMLMatchesTable(t *testing.T) {

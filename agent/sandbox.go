@@ -586,7 +586,22 @@ func foldShellInput(pending, text, paste string, submit bool, keys, hex []string
 		}
 		submitted = true
 	}
-	pending += text
+	appendText := func(s string) {
+		for len(s) > 0 {
+			i := strings.IndexAny(s, "\r\n")
+			if i < 0 {
+				pending += s
+				return
+			}
+			pending += s[:i]
+			complete()
+			if s[i] == '\r' && i+1 < len(s) && s[i+1] == '\n' {
+				i++
+			}
+			s = s[i+1:]
+		}
+	}
+	appendText(text)
 	if submit {
 		complete()
 	}

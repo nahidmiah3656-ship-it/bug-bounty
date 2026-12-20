@@ -4,10 +4,10 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"os"
-	"path/filepath"
 	"runtime"
 	"strconv"
 	"strings"
+	"sync"
 )
 
 // Env is the override set for the worker container. hooksPath points at an
@@ -28,15 +28,24 @@ func EnvFingerprint() string {
 }
 
 // EnvHost is Env with a host-side empty hooks directory. The worker image path
-// is not created on the panel, so EnvHost makes one under the temp directory.
+// is not created on the panel, so EnvHost creates one private directory per
+// process. If that fails, core.hooksPath points at a non-directory and no hook
+// can run.
 func EnvHost() []string {
-	dir := hostNoHooksDir()
-	_ = os.MkdirAll(dir, 0o700)
-	return gitEnv(dir)
+	hostHooks.once.Do(func() {
+		dir, err := os.MkdirTemp("", "artex-no-hooks-")
+		if err != nil {
+			hostHooks.path = nullConfig()
+			return
+		}
+		hostHooks.path = dir
+	})
+	return gitEnv(hostHooks.path)
 }
 
-func hostNoHooksDir() string {
-	return filepath.Join(os.TempDir(), "artex-no-hooks")
+var hostHooks struct {
+	once sync.Once
+	path string
 }
 
 func gitEnv(hooksPath string) []string {

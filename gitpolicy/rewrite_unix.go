@@ -193,7 +193,7 @@ func writeNoFollow(dir, name string, data []byte) error {
 	if st.Mode&unix.S_IFMT != unix.S_IFREG {
 		return fmt.Errorf("gitpolicy: %s is not a regular file", name)
 	}
-	perm := st.Mode & 0o7777
+	perm := uint32(st.Mode & 0o7777)
 
 	// Write a sibling temporary file and rename it over the original only
 	// after the full content is on disk, so a failed write cannot truncate the

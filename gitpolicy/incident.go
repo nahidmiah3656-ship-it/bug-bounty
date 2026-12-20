@@ -101,6 +101,9 @@ func RunsGit(command string) bool {
 		if found {
 			return false
 		}
+		if _, ok := n.(*syntax.FuncDecl); ok {
+			return false
+		}
 		call, ok := n.(*syntax.CallExpr)
 		if !ok {
 			return true

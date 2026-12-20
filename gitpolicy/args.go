@@ -104,6 +104,13 @@ func SafeArgs(args []string) []string {
 			}
 		case afterCmd && (cmd == "clone" || cmd == "init") && strings.HasPrefix(a, "--config=") && hostileOverride(strings.TrimPrefix(a, "--config=")):
 			continue
+		case afterCmd && cmd == "clone" && a == "-c" && i+1 < len(args):
+			if hostileOverride(args[i+1]) {
+				i++
+				continue
+			}
+		case afterCmd && cmd == "clone" && strings.HasPrefix(a, "-c") && len(a) > 2 && hostileOverride(a[2:]):
+			continue
 		}
 		filtered = append(filtered, a)
 	}

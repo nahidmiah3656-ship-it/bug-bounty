@@ -115,6 +115,33 @@ func TestShellSendAccumulatesUnsubmittedFragments(t *testing.T) {
 	hostShells.Delete(hostShellSessionKey(tc, "s-frag"))
 }
 
+func TestFoldShellInputTreatsEmbeddedNewlinesAsSubmit(t *testing.T) {
+	tests := []struct {
+		name          string
+		pending       string
+		text          string
+		wantScript    string
+		wantPending   string
+		wantSubmitted bool
+	}{
+		{"unsubmitted fragment", "cd rep", "o", "", "cd repo", false},
+		{"lf", "cd repo", "\ngit status", "cd repo\n", "git status", true},
+		{"cr", "cd repo", "\rgit status", "cd repo\n", "git status", true},
+		{"crlf", "cd repo", "\r\ngit status", "cd repo\n", "git status", true},
+		{"several lines", "", "cd repo\r\ngit status\n", "cd repo\ngit status\n", "", true},
+		{"empty line", "", "\n", "", "", true},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			script, pending, submitted := foldShellInput(tc.pending, tc.text, "", false, nil, nil)
+			if script != tc.wantScript || pending != tc.wantPending || submitted != tc.wantSubmitted {
+				t.Fatalf("foldShellInput = %q, %q, %v; want %q, %q, %v",
+					script, pending, submitted, tc.wantScript, tc.wantPending, tc.wantSubmitted)
+			}
+		})
+	}
+}
+
 func TestShellSendIgnoresRemoteSessionInput(t *testing.T) {
 	root := t.TempDir()
 	repo := filepath.Join(root, "repo")
