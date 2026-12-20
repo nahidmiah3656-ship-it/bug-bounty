@@ -504,18 +504,41 @@ func NeutralizeHost(workdir, command string, environ []string) (removed []string
 		add(workdir, nil, nil)
 	}
 	if strings.TrimSpace(command) != "" {
-		walkBashGit(workdir, command, add)
+		walkBashGit([]string{workdir}, command, add)
 	}
 	return removed, hooks, err
 }
 
-// CommandCwd is the directory a later command in the same shell would use
-// after command. A parse failure leaves start unchanged.
+// CommandCwd is the directory a later command in the same shell definitely
+// uses after command, or "" when the result depends on runtime control flow,
+// a non-literal cd, or a parse failure.
 func CommandCwd(start, command string) string {
-	if strings.TrimSpace(command) == "" {
-		return start
+	definite, _ := CommandCwds([]string{start}, command)
+	return definite
+}
+
+// CommandCwds returns every directory a shell could be in after command when
+// it may start in any of starts. A cd in a conditional, loop or case branch
+// adds candidates without dropping the paths that skip it, so callers can
+// neutralize each candidate before a later git invocation instead of trusting
+// a single predicted directory. definite is the one directory every execution
+// path ends in, or "" when the outcome is uncertain.
+func CommandCwds(starts []string, command string) (definite string, candidates []string) {
+	in := newCwdSet(starts...)
+	if len(in.dirs) == 0 {
+		return "", nil
 	}
-	return walkBashGit(start, command, func(string, []string, []string) {})
+	if strings.TrimSpace(command) == "" {
+		if len(in.dirs) == 1 {
+			return in.dirs[0], in.dirs
+		}
+		return "", in.dirs
+	}
+	out := walkBashGit(in.dirs, command, func(string, []string, []string) {})
+	if out.exact && len(out.dirs) == 1 {
+		definite = out.dirs[0]
+	}
+	return definite, out.dirs
 }
 
 var (
@@ -595,14 +618,85 @@ func NeutralizePython(workdir, code string, environ []string) (removed []string,
 	return removed, hooks, err
 }
 
-func walkBashGit(workdir, command string, add func(dir string, args []string, env []string)) string {
+// cwdSet is the set of directories a shell could be in at one point of a
+// command. exact is false when the analysis cannot bound the outcome: an
+// unparseable command, a non-literal cd, or a loop whose body moves the shell.
+type cwdSet struct {
+	dirs  []string
+	exact bool
+}
+
+const maxCwdCandidates = 32
+
+func newCwdSet(starts ...string) cwdSet {
+	s := cwdSet{exact: true}
+	for _, d := range starts {
+		if d == "" {
+			d = "."
+		}
+		s.dirs = appendUniqueDir(s.dirs, d)
+	}
+	return s
+}
+
+func containsDir(dirs []string, dir string) bool {
+	for _, d := range dirs {
+		if d == dir {
+			return true
+		}
+	}
+	return false
+}
+
+func appendUniqueDir(dirs []string, dir string) []string {
+	dir = filepath.Clean(dir)
+	if containsDir(dirs, dir) || len(dirs) >= maxCwdCandidates {
+		return dirs
+	}
+	return append(dirs, dir)
+}
+
+func sameDirs(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for _, d := range a {
+		if !containsDir(b, d) {
+			return false
+		}
+	}
+	return true
+}
+
+// unionCwds returns every directory either set may end in. Exceeding the cap
+// keeps the known candidates but marks the result inexact so no caller treats
+// it as the shell's definite directory.
+func unionCwds(a, b cwdSet) cwdSet {
+	out := cwdSet{exact: a.exact && b.exact}
+	for _, list := range [][]string{a.dirs, b.dirs} {
+		for _, d := range list {
+			if !containsDir(out.dirs, filepath.Clean(d)) && len(out.dirs) >= maxCwdCandidates {
+				out.exact = false
+				continue
+			}
+			out.dirs = appendUniqueDir(out.dirs, d)
+		}
+	}
+	return out
+}
+
+func walkBashGit(starts []string, command string, add func(dir string, args []string, env []string)) cwdSet {
+	in := newCwdSet(starts...)
 	f, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
 	if err != nil {
-		add(workdir, nil, nil)
-		return workdir
+		for _, d := range in.dirs {
+			add(d, nil, nil)
+		}
+		in.exact = false
+		return in
 	}
 	w := bashGitWalk{add: add}
-	return w.stmts(f.Stmts, workdir)
+	return w.stmts(f.Stmts, in)
 }
 
 // IsLocalShellCommand reports whether command ends in a local shell (bash,
@@ -634,93 +728,130 @@ type bashGitWalk struct {
 	add func(dir string, args []string, env []string)
 }
 
-func (w *bashGitWalk) stmts(stmts []*syntax.Stmt, cwd string) string {
+func (w *bashGitWalk) stmts(stmts []*syntax.Stmt, in cwdSet) cwdSet {
 	for _, st := range stmts {
-		cwd = w.stmt(st, cwd)
+		in = w.stmt(st, in)
 	}
-	return cwd
+	return in
 }
 
-func (w *bashGitWalk) stmt(st *syntax.Stmt, cwd string) string {
+func (w *bashGitWalk) stmt(st *syntax.Stmt, in cwdSet) cwdSet {
 	if st == nil || st.Cmd == nil {
-		return cwd
+		return in
 	}
 	// Background jobs run in a subshell: their cd cannot move the parent.
 	if st.Background || st.Coprocess {
-		w.cmd(st.Cmd, cwd)
-		return cwd
+		w.cmd(st.Cmd, in)
+		return in
 	}
-	return w.cmd(st.Cmd, cwd)
+	return w.cmd(st.Cmd, in)
 }
 
-func (w *bashGitWalk) cmd(cmd syntax.Command, cwd string) string {
+func (w *bashGitWalk) cmd(cmd syntax.Command, in cwdSet) cwdSet {
 	switch c := cmd.(type) {
 	case *syntax.CallExpr:
-		return w.call(c, cwd)
+		return w.call(c, in)
 	case *syntax.BinaryCmd:
-		if c.Op == syntax.Pipe || c.Op == syntax.PipeAll {
+		switch c.Op {
+		case syntax.Pipe, syntax.PipeAll:
 			// Each pipeline segment runs in its own subshell.
-			w.stmt(c.X, cwd)
-			w.stmt(c.Y, cwd)
-			return cwd
+			w.stmt(c.X, in)
+			w.stmt(c.Y, in)
+			return in
+		case syntax.AndStmt, syntax.OrStmt:
+			// The right side runs only when the left side's status allows it,
+			// so the shell may stay where the left side left it.
+			afterX := w.stmt(c.X, in)
+			return unionCwds(afterX, w.stmt(c.Y, afterX))
+		default:
+			return w.stmt(c.Y, w.stmt(c.X, in))
 		}
-		cwd = w.stmt(c.X, cwd)
-		return w.stmt(c.Y, cwd)
 	case *syntax.Subshell:
-		w.stmts(c.Stmts, cwd)
-		return cwd
+		w.stmts(c.Stmts, in)
+		return in
 	case *syntax.Block:
-		return w.stmts(c.Stmts, cwd)
+		return w.stmts(c.Stmts, in)
 	case *syntax.IfClause:
-		for c != nil {
-			cwd = w.stmts(c.Cond, cwd)
-			cwd = w.stmts(c.Then, cwd)
-			c = c.Else
-		}
-		return cwd
+		return w.ifClause(c, in)
 	case *syntax.WhileClause:
-		cwd = w.stmts(c.Cond, cwd)
-		return w.stmts(c.Do, cwd)
-	case *syntax.ForClause:
-		return w.stmts(c.Do, cwd)
-	case *syntax.CaseClause:
-		for _, item := range c.Items {
-			cwd = w.stmts(item.Stmts, cwd)
+		afterCond := w.stmts(c.Cond, in)
+		afterBody := w.stmts(c.Do, afterCond)
+		if !sameDirs(afterCond.dirs, afterBody.dirs) {
+			// Another iteration may move the shell again.
+			afterBody.exact = false
 		}
-		return cwd
+		return unionCwds(afterCond, afterBody)
+	case *syntax.ForClause:
+		afterBody := w.stmts(c.Do, in)
+		if !sameDirs(in.dirs, afterBody.dirs) {
+			afterBody.exact = false
+		}
+		return unionCwds(in, afterBody)
+	case *syntax.CaseClause:
+		out := in
+		for _, item := range c.Items {
+			out = unionCwds(out, w.stmts(item.Stmts, in))
+		}
+		return out
 	case *syntax.FuncDecl:
 		// The body runs only when called; neutralize calls in it from here,
 		// but a cd inside does not move the caller.
-		w.stmt(c.Body, cwd)
-		return cwd
+		w.stmt(c.Body, in)
+		return in
 	case *syntax.TimeClause:
-		return w.stmt(c.Stmt, cwd)
+		return w.stmt(c.Stmt, in)
 	case *syntax.CoprocClause:
-		w.stmt(c.Stmt, cwd)
-		return cwd
+		w.stmt(c.Stmt, in)
+		return in
 	default:
-		return cwd
+		return in
 	}
 }
 
-func (w *bashGitWalk) call(call *syntax.CallExpr, cwd string) string {
+func (w *bashGitWalk) ifClause(c *syntax.IfClause, in cwdSet) cwdSet {
+	afterCond := w.stmts(c.Cond, in)
+	out := unionCwds(afterCond, w.stmts(c.Then, afterCond))
+	if c.Else != nil {
+		out = unionCwds(out, w.ifClause(c.Else, afterCond))
+	}
+	return out
+}
+
+func (w *bashGitWalk) call(call *syntax.CallExpr, in cwdSet) cwdSet {
 	argv := callArgv(call)
 	if len(argv) == 0 {
-		return cwd
+		return in
 	}
 	env := callEnv(call)
 	prog := filepath.Base(argv[0])
 	switch {
-	case prog == "cd" && len(argv) > 1:
-		next := joinAbs(cwd, argv[1])
-		w.add(next, nil, env)
-		return next
+	case prog == "cd":
+		if len(argv) == 1 || argv[1] == "-" {
+			in.exact = false
+			return in
+		}
+		path, literal := wordLiteral(call.Args[1])
+		if !literal || path == "" {
+			in.exact = false
+			return in
+		}
+		out := cwdSet{exact: in.exact}
+		for _, d := range in.dirs {
+			next := joinAbs(d, path)
+			w.add(next, nil, env)
+			out.dirs = appendUniqueDir(out.dirs, next)
+		}
+		return out
 	case prog == "git":
-		w.add(cwd, argv[1:], env)
+		for _, d := range in.dirs {
+			w.add(d, argv[1:], env)
+		}
 	case strings.HasPrefix(prog, "git-"):
-		w.add(cwd, append([]string{strings.TrimPrefix(prog, "git-")}, argv[1:]...), env)
+		for _, d := range in.dirs {
+			w.add(d, append([]string{strings.TrimPrefix(prog, "git-")}, argv[1:]...), env)
+		}
 	}
-	return cwd
+	return in
 }
 
 // callEnv returns literal command-local GIT_DIR assignments so

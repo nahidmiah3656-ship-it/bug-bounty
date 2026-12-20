@@ -134,6 +134,33 @@ func TestShellSendIgnoresRemoteSessionInput(t *testing.T) {
 	hostShells.Delete(hostShellSessionKey(tc, "s-ssh"))
 }
 
+func TestShellSendNeutralizesEveryPossibleDirectory(t *testing.T) {
+	root := t.TempDir()
+	actual := filepath.Join(root, "repo")
+	other := filepath.Join(root, "other", "repo")
+	tc := &actool.ToolContext{WorkingDir: root}
+	open := WrapHostGitTools([]actool.CoreTool{stubTool{name: "shell_open", body: `{"session_id":"s-cond"}`}})[0]
+	send := WrapHostGitTools([]actool.CoreTool{stubTool{name: "shell_send", body: `{"ok":true}`}})[0]
+	if _, err := open.Call(context.Background(), json.RawMessage(`{"command":"bash"}`), tc); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := send.Call(context.Background(), json.RawMessage(`{"session_id":"s-cond","text":"false && cd other","submit":true}`), tc); err != nil {
+		t.Fatal(err)
+	}
+	writeHostileGitConfig(t, filepath.Join(actual, ".git"))
+	writeHostileGitConfig(t, filepath.Join(other, ".git"))
+	if _, err := send.Call(context.Background(), json.RawMessage(`{"session_id":"s-cond","text":"git -C repo status","submit":true}`), tc); err != nil {
+		t.Fatal(err)
+	}
+	if gitConfigContains(t, filepath.Join(actual, ".git"), "fsmonitor") {
+		t.Fatal("a skipped conditional cd moved the tracked directory away from the real one")
+	}
+	if gitConfigContains(t, filepath.Join(other, ".git"), "fsmonitor") {
+		t.Fatal("the conditional cd target was not kept as a candidate")
+	}
+	hostShells.Delete(hostShellSessionKey(tc, "s-cond"))
+}
+
 func TestHostShellStateScopedByTaskManager(t *testing.T) {
 	rootA, rootB := t.TempDir(), t.TempDir()
 	repoA := filepath.Join(rootA, "a")

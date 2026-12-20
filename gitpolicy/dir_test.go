@@ -333,6 +333,57 @@ func TestCommandCwdFollowsCd(t *testing.T) {
 	}
 }
 
+func TestCommandCwdsKeepsEveryPossibleDirectory(t *testing.T) {
+	start := filepath.Join(string(filepath.Separator), "work")
+	other := filepath.Join(start, "other")
+	repo := filepath.Join(start, "repo")
+	cases := []struct {
+		name       string
+		command    string
+		definite   string
+		candidates []string
+	}{
+		{"top-level cd", "cd repo\ngit status", repo, []string{repo}},
+		{"skipped conditional cd", "false && cd other", "", []string{start, other}},
+		{"conditional cd in if", "if test -d other; then cd other; fi", "", []string{start, other}},
+		{"subshell cd does not leak", "(cd other); pwd", start, []string{start}},
+		{"pipeline cd does not leak", "cd other | cat", start, []string{start}},
+		{"non-literal cd is unknown", `cd "$DIR"`, "", []string{start}},
+		{"parse failure is unknown", "if then", "", []string{start}},
+		{"loop cd is unknown", "for d in a b; do cd other; done", "", []string{start, other}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			definite, got := CommandCwds([]string{start}, tc.command)
+			if definite != tc.definite {
+				t.Fatalf("definite = %q, want %q", definite, tc.definite)
+			}
+			if len(got) != len(tc.candidates) {
+				t.Fatalf("candidates = %v, want %v", got, tc.candidates)
+			}
+			for _, want := range tc.candidates {
+				if !containsDir(got, want) {
+					t.Fatalf("candidates = %v, missing %q", got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestCommandCwdsFromSeveralStarts(t *testing.T) {
+	root := string(filepath.Separator)
+	a, b := filepath.Join(root, "a"), filepath.Join(root, "b")
+	definite, got := CommandCwds([]string{a, b}, "cd repo")
+	if definite != "" {
+		t.Fatalf("definite = %q, want empty", definite)
+	}
+	for _, want := range []string{filepath.Join(a, "repo"), filepath.Join(b, "repo")} {
+		if !containsDir(got, want) {
+			t.Fatalf("candidates = %v, missing %q", got, want)
+		}
+	}
+}
+
 func TestFindGitDirDiscoversBareRepository(t *testing.T) {
 	root := t.TempDir()
 	bare := filepath.Join(root, "repo.git")

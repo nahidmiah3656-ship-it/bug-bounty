@@ -453,6 +453,12 @@ func PrepareHostGit(ctx context.Context, tc *actool.ToolContext, command string)
 }
 
 func prepareHostGitAt(ctx context.Context, tc *actool.ToolContext, workdir, command string) (restore func(), err error) {
+	return prepareHostGitDirs(ctx, tc, []string{workdir}, command)
+}
+
+// prepareHostGitDirs neutralizes every directory the shell may be in plus the
+// directories named by command, then appends EnvHost to tc.Env.
+func prepareHostGitDirs(ctx context.Context, tc *actool.ToolContext, dirs []string, command string) (restore func(), err error) {
 	environ := []string(nil)
 	restore = func() {}
 	if tc != nil {
@@ -461,7 +467,24 @@ func prepareHostGitAt(ctx context.Context, tc *actool.ToolContext, workdir, comm
 		tc.Env = append(append([]string{}, prev...), gitpolicy.EnvHost()...)
 		restore = func() { tc.Env = prev }
 	}
-	removed, hooks, err := gitpolicy.NeutralizeHost(workdir, command, environ)
+	if len(dirs) == 0 {
+		dirs = []string{""}
+	}
+	seen := make(map[string]bool, len(dirs))
+	var removed []string
+	hooks := false
+	for _, dir := range dirs {
+		if seen[dir] {
+			continue
+		}
+		seen[dir] = true
+		r, h, nerr := gitpolicy.NeutralizeHost(dir, command, environ)
+		removed = append(removed, r...)
+		hooks = hooks || h
+		if nerr != nil && err == nil {
+			err = nerr
+		}
+	}
 	RecordGitIncident(ctx, removed, hooks)
 	if err != nil {
 		restore()
@@ -497,9 +520,10 @@ type hostShellKey struct {
 
 // hostShellState is what the wrapper knows about one interactive session.
 type hostShellState struct {
-	cwd        string // directory the local shell is in
-	pending    string // typed text not yet submitted with Enter
-	localShell bool   // shell_open started a local shell, not ssh/a REPL
+	cwd        string   // last directory every execution path agreed on
+	candidates []string // every directory the shell may be in, including cwd
+	pending    string   // typed text not yet submitted with Enter
+	localShell bool     // shell_open started a local shell, not ssh/a REPL
 }
 
 // hostShells maps hostShellKey to *hostShellState. The PTY does not report
@@ -632,8 +656,12 @@ func (t *hostGitTool) callOpen(ctx context.Context, input json.RawMessage, tc *a
 	res, callErr := t.CoreTool.Call(ctx, input, tc)
 	if id := sessionIDFromResult(res); id != "" {
 		st := &hostShellState{cwd: start, localShell: gitpolicy.IsLocalShellCommand(in.Command)}
-		if end := gitpolicy.CommandCwd(start, in.Command); end != "" {
-			st.cwd = end
+		if start != "" {
+			definite, candidates := gitpolicy.CommandCwds([]string{start}, in.Command)
+			if definite != "" {
+				st.cwd = definite
+			}
+			st.candidates = candidates
 		}
 		hostShells.Store(hostShellSessionKey(tc, id), st)
 	}
@@ -655,6 +683,15 @@ func (t *hostGitTool) callSend(ctx context.Context, input json.RawMessage, tc *a
 	if st != nil && st.cwd != "" {
 		start = st.cwd
 	}
+	// The PTY does not report its directory. Every directory an earlier
+	// command could have moved the shell into stays a candidate until a later
+	// command resolves it, so a skipped or conditional cd is never trusted.
+	var starts []string
+	if st != nil && len(st.candidates) > 0 {
+		starts = st.candidates
+	} else if start != "" {
+		starts = []string{start}
+	}
 	// Input to ssh, a REPL or a database client is not local shell syntax.
 	// Only a session opened as a local shell accumulates and parses lines.
 	var script, nextPending string
@@ -662,7 +699,7 @@ func (t *hostGitTool) callSend(ctx context.Context, input json.RawMessage, tc *a
 	if st != nil && st.localShell {
 		script, nextPending, submitted = foldShellInput(st.pending, in.Text, in.Paste, in.Submit, in.Keys, in.Hex)
 	}
-	restore, err := prepareHostGitAt(ctx, tc, start, script)
+	restore, err := prepareHostGitDirs(ctx, tc, starts, script)
 	if err != nil {
 		return actool.Errorf("Error: git config in the working directory could not be neutralized: " + err.Error()), nil
 	}
@@ -673,8 +710,12 @@ func (t *hostGitTool) callSend(ctx context.Context, input json.RawMessage, tc *a
 	if callErr == nil && st != nil && st.localShell {
 		st.pending = nextPending
 		if submitted {
-			if end := gitpolicy.CommandCwd(start, script); end != "" {
-				st.cwd = end
+			definite, candidates := gitpolicy.CommandCwds(starts, script)
+			if len(candidates) > 0 {
+				st.candidates = candidates
+			}
+			if definite != "" {
+				st.cwd = definite
 			}
 		}
 	}
