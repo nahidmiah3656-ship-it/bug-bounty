@@ -7,6 +7,8 @@ import (
 	"path/filepath"
 	"sort"
 	"strings"
+
+	"mvdan.cc/sh/v3/syntax"
 )
 
 // Sentinel marks one incident line on the git wrapper's stderr. The payload
@@ -85,24 +87,36 @@ func envNames() []string {
 
 // RunsGit reports whether a Bash command line starts git itself. An echo, a
 // shell, or any other program does not, so a copy of the incident line in
-// their output is not the wrapper.
+// their output is not the wrapper. Shell quoting and leading environment
+// assignments are parsed, so `"git" status` runs git while
+// `X=' git ' echo ...` does not.
 func RunsGit(command string) bool {
-	for _, field := range strings.Fields(command) {
-		if isEnvAssign(field) {
-			continue
-		}
-		base := filepath.Base(field)
-		return base == "git" || base == "artex-git"
-	}
-	return false
-}
-
-func isEnvAssign(field string) bool {
-	key, _, ok := strings.Cut(field, "=")
-	if !ok || key == "" || strings.Contains(key, "/") || strings.Contains(key, `\`) {
+	f, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
+	if err != nil {
 		return false
 	}
-	return true
+	var prog string
+	found := false
+	syntax.Walk(f, func(n syntax.Node) bool {
+		if found {
+			return false
+		}
+		call, ok := n.(*syntax.CallExpr)
+		if !ok {
+			return true
+		}
+		argv := callArgv(call)
+		if len(argv) == 0 {
+			return true
+		}
+		prog = filepath.Base(argv[0])
+		found = true
+		return false
+	})
+	if !found {
+		return false
+	}
+	return prog == "git" || prog == "artex-git"
 }
 
 // IncidentsForCommand returns wrapper incidents in result only when command is

@@ -1,6 +1,8 @@
 package gitpolicy
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -12,6 +14,18 @@ import (
 // empty directory on that image's read-only root. GIT_CONFIG_GLOBAL and
 // GIT_CONFIG_NOSYSTEM keep $HOME/.gitconfig and /etc/gitconfig from running.
 func Env() []string { return gitEnv(NoHooksDir) }
+
+// EnvFingerprint identifies the exact override set Env installs in a worker.
+// Sandboxes record it so a runner whose Env changed replaces a stale worker
+// instead of reusing one that lacks the current Git protections.
+func EnvFingerprint() string {
+	h := sha256.New()
+	for _, kv := range Env() {
+		h.Write([]byte(kv))
+		h.Write([]byte{0})
+	}
+	return hex.EncodeToString(h.Sum(nil)[:8])
+}
 
 // EnvHost is Env with a host-side empty hooks directory. The worker image path
 // is not created on the panel, so EnvHost makes one under the temp directory.

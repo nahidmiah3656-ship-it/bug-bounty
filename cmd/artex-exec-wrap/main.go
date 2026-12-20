@@ -125,7 +125,7 @@ func run() int {
 		fmt.Fprintln(os.Stderr, "usage: artex-exec-wrap ["+landlockFlag+"enforce|required|off] [--allow-read=<dir>|--allow-write=<dir>]... [--exec-id=<hex>] <timeout_ms> -- <argv...>")
 		return 2
 	}
-	if err := neutralizeCwdGit(); err != nil {
+	if err := neutralizeCwdGit(argv); err != nil {
 		fmt.Fprintf(os.Stderr, "artex-exec-wrap: %s\n", err.Error())
 		return 1
 	}
@@ -215,15 +215,12 @@ func runInit() int {
 // neutralizeCwdGit strips a hostile repository config before the command runs.
 // A second call on an already-clean repository does not rewrite the file.
 // A symlink is a failure: the command is not started.
-func neutralizeCwdGit() error {
+func neutralizeCwdGit(argv []string) error {
 	cwd, err := os.Getwd()
 	if err != nil {
 		return err
 	}
-	command := ""
-	if len(os.Args) >= 6 && os.Args[2] == "--" && os.Args[3] == "bash" && os.Args[4] == "-c" {
-		command = os.Args[5]
-	}
+	command := shellCommand(argv)
 	removed, hooks, err := gitpolicy.NeutralizeHost(cwd, command, os.Environ())
 	if err != nil {
 		return err
@@ -234,6 +231,39 @@ func neutralizeCwdGit() error {
 		}
 	}
 	return nil
+}
+
+// shellCommand returns the -c script of a bash/sh invocation in argv, after
+// the wrapper's own flags (landlock mode, path grants, timeout) were parsed.
+func shellCommand(argv []string) string {
+	for i, a := range argv {
+		base := filepath.Base(a)
+		if base != "bash" && base != "sh" {
+			continue
+		}
+		for j := i + 1; j < len(argv); j++ {
+			arg := argv[j]
+			switch {
+			case arg == "--":
+				return ""
+			case arg == "-o" || arg == "+o":
+				j++
+			case strings.HasPrefix(arg, "--"):
+				continue
+			case strings.HasPrefix(arg, "-") || strings.HasPrefix(arg, "+"):
+				if strings.ContainsRune(arg[1:], 'c') {
+					if j+1 < len(argv) {
+						return argv[j+1]
+					}
+					return ""
+				}
+			default:
+				return ""
+			}
+		}
+		return ""
+	}
+	return ""
 }
 
 func terminateGroup(pgid int, waitCh <-chan error, grace time.Duration) {

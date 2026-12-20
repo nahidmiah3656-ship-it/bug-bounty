@@ -145,3 +145,22 @@ func TestUnenforceablePolicy(t *testing.T) {
 		t.Fatalf("required must name the cause: %q", required)
 	}
 }
+
+func TestShellCommandUsesParsedArgv(t *testing.T) {
+	cases := []struct {
+		argv []string
+		want string
+	}{
+		{[]string{"bash", "-c", "cd /workspace/other; git status"}, "cd /workspace/other; git status"},
+		{[]string{"/bin/bash", "-lc", "cd repo"}, "cd repo"},
+		{[]string{"bash", "-o", "pipefail", "-c", "cd repo"}, "cd repo"},
+		{[]string{"sh", "--norc", "-c", "git status"}, "git status"},
+		{[]string{"bash", "script.sh", "-c", "ignored"}, ""},
+		{[]string{"ssh", "host"}, ""},
+	}
+	for _, tc := range cases {
+		if got := shellCommand(tc.argv); got != tc.want {
+			t.Errorf("shellCommand(%q) = %q, want %q", tc.argv, got, tc.want)
+		}
+	}
+}

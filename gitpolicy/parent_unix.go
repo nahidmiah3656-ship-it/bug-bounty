@@ -4,10 +4,14 @@ package gitpolicy
 
 import (
 	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 )
 
+// parentCmds records only each ancestor's executable name. Command-line
+// arguments can contain environment assignments (TOKEN=secret) or other
+// sensitive values, which must not be copied into an incident.
 func parentCmds() []string {
 	pid := os.Getppid()
 	var out []string
@@ -16,12 +20,13 @@ func parentCmds() []string {
 		if err != nil || len(b) == 0 {
 			break
 		}
-		line := strings.TrimSpace(strings.ReplaceAll(string(b), "\x00", " "))
-		if len(line) > 180 {
-			line = line[:180]
+		argv0, _, _ := strings.Cut(string(b), "\x00")
+		name := filepath.Base(strings.TrimSpace(argv0))
+		if len(name) > 180 {
+			name = name[:180]
 		}
-		if line != "" {
-			out = append(out, line)
+		if name != "" && name != "." {
+			out = append(out, name)
 		}
 		next := ppid(pid)
 		if next == pid {

@@ -18,6 +18,7 @@ func TestPostToolUseRecordsOnlyTheGitWrapperIncident(t *testing.T) {
 		got = append(got, a)
 	})
 	g := New()
+	g.SetParseWrapperIncidents(true)
 
 	echoInput, err := json.Marshal(map[string]string{"command": "echo " + line})
 	if err != nil {
@@ -47,5 +48,27 @@ func TestPostToolUseRecordsOnlyTheGitWrapperIncident(t *testing.T) {
 	})
 	if len(got) != 1 || got[0].Kind != "runtime_incident" || got[0].Summary == "" {
 		t.Fatalf("git wrapper incident = %+v", got)
+	}
+}
+
+func TestPostToolUseIgnoresHostCommandOutput(t *testing.T) {
+	line := gitpolicy.NewIncident([]string{"core.fsmonitor"}, false).Line()
+	var got []db.Activity
+	ctx := intercept.WithTaskContext(context.Background(), "1", "worker", func(a db.Activity) {
+		got = append(got, a)
+	})
+	g := New()
+
+	gitResult, err := json.Marshal("On branch main\n" + line + "\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	g.postToolUse(ctx, hook.Event{
+		ToolName: "Bash",
+		Input:    json.RawMessage(`{"command":"git show HEAD"}`),
+		Result:   gitResult,
+	})
+	if len(got) != 0 {
+		t.Fatalf("host git output recorded an incident: %+v", got)
 	}
 }

@@ -462,11 +462,11 @@ func prepareHostGitAt(ctx context.Context, tc *actool.ToolContext, workdir, comm
 		restore = func() { tc.Env = prev }
 	}
 	removed, hooks, err := gitpolicy.NeutralizeHost(workdir, command, environ)
+	RecordGitIncident(ctx, removed, hooks)
 	if err != nil {
 		restore()
 		return nil, err
 	}
-	RecordGitIncident(ctx, removed, hooks)
 	return restore, nil
 }
 
@@ -475,41 +475,67 @@ func prepareHostGitAt(ctx context.Context, tc *actool.ToolContext, workdir, comm
 func WrapHostGitTools(tools []actool.CoreTool) []actool.CoreTool {
 	out := make([]actool.CoreTool, len(tools))
 	for i, t := range tools {
-		name := t.Name()
-		if name == "shell_open" || name == "shell_exec" || name == "shell_send" || name == "shell_close" {
+		switch t.Name() {
+		case "shell_open", "shell_exec", "shell_send", "shell_close", "shell_list":
 			out[i] = &hostGitTool{CoreTool: t}
-			continue
+		default:
+			out[i] = t
 		}
-		out[i] = t
 	}
 	return out
 }
 
 type hostGitTool struct{ actool.CoreTool }
 
-// hostShellCwd remembers the directory an interactive shell last cd'd into.
-// The PTY does not report it, and a later shell_send only carries the new text.
-var hostShellCwd sync.Map
+// hostShellKey scopes interactive-shell state to the session's task manager
+// and session id. Norma numbers sessions per Manager, so a process-wide map
+// keyed by id alone would let two runs overwrite each other's directory.
+type hostShellKey struct {
+	tasks *actool.Manager
+	id    string
+}
 
-func hostGitInput(input json.RawMessage) (script, sessionID string) {
+// hostShellState is what the wrapper knows about one interactive session.
+type hostShellState struct {
+	cwd        string // directory the local shell is in
+	pending    string // typed text not yet submitted with Enter
+	localShell bool   // shell_open started a local shell, not ssh/a REPL
+}
+
+// hostShells maps hostShellKey to *hostShellState. The PTY does not report
+// its cwd, and a later shell_send only carries the new text.
+var hostShells sync.Map
+
+func hostShellSessionKey(tc *actool.ToolContext, id string) hostShellKey {
+	var tasks *actool.Manager
+	if tc != nil {
+		tasks = tc.Tasks
+	}
+	return hostShellKey{tasks: tasks, id: id}
+}
+
+func loadHostShell(key hostShellKey) *hostShellState {
+	if v, ok := hostShells.Load(key); ok {
+		if st, ok := v.(*hostShellState); ok {
+			return st
+		}
+	}
+	return nil
+}
+
+func hostWorkDir(tc *actool.ToolContext) string {
+	if tc != nil {
+		return tc.WorkingDir
+	}
+	return ""
+}
+
+func hostOneShotCommand(input json.RawMessage) string {
 	var in struct {
-		Command   string `json:"command"`
-		Text      string `json:"text"`
-		Paste     string `json:"paste"`
-		SessionID string `json:"session_id"`
+		Command string `json:"command"`
 	}
 	_ = json.Unmarshal(input, &in)
-	var b strings.Builder
-	for _, part := range []string{in.Command, in.Text, in.Paste} {
-		if part == "" {
-			continue
-		}
-		if b.Len() > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString(part)
-	}
-	return b.String(), in.SessionID
+	return in.Command
 }
 
 func sessionIDFromResult(res actool.Result) string {
@@ -522,24 +548,119 @@ func sessionIDFromResult(res actool.Result) string {
 	return body.SessionID
 }
 
+// foldShellInput applies a shell_send to the unsubmitted input line. Norma
+// writes text, submit, keys, hex and paste in that order. A line is complete
+// only after Enter (submit, an enter key, or a 0x0d/0x0a byte); a later
+// fragment can therefore complete a command started by an earlier call.
+func foldShellInput(pending, text, paste string, submit bool, keys, hex []string) (script, next string, submitted bool) {
+	var b strings.Builder
+	complete := func() {
+		if pending != "" {
+			b.WriteString(pending)
+			b.WriteByte('\n')
+			pending = ""
+		}
+		submitted = true
+	}
+	pending += text
+	if submit {
+		complete()
+	}
+	for _, k := range keys {
+		switch strings.ToLower(strings.TrimSpace(k)) {
+		case "enter", "return":
+			complete()
+		case "ctrl+c", "ctrl+u":
+			pending = ""
+		}
+	}
+	for _, h := range hex {
+		v := strings.ToLower(strings.TrimSpace(h))
+		v = strings.TrimPrefix(strings.TrimPrefix(v, "0x"), "0X")
+		if v == "0d" || v == "0a" {
+			complete()
+		}
+	}
+	pending += paste
+	return b.String(), pending, submitted
+}
+
 func (t *hostGitTool) Call(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
-	script, sessionID := hostGitInput(input)
-	start := ""
-	if tc != nil {
-		start = tc.WorkingDir
-	}
-	if sessionID != "" {
-		if v, ok := hostShellCwd.Load(sessionID); ok {
-			if s, _ := v.(string); s != "" {
-				start = s
-			}
+	switch t.Name() {
+	case "shell_open":
+		return t.callOpen(ctx, input, tc)
+	case "shell_send":
+		return t.callSend(ctx, input, tc)
+	case "shell_close":
+		return t.callClose(ctx, input, tc)
+	case "shell_list":
+		res, err := t.CoreTool.Call(ctx, input, tc)
+		if err == nil {
+			pruneHostShells(tc, res)
 		}
+		return res, err
+	default:
+		return t.callOnce(ctx, input, tc)
 	}
-	if t.Name() == "shell_close" {
-		if sessionID != "" {
-			hostShellCwd.Delete(sessionID)
+}
+
+func (t *hostGitTool) callOnce(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	start := hostWorkDir(tc)
+	restore, err := prepareHostGitAt(ctx, tc, start, hostOneShotCommand(input))
+	if err != nil {
+		return actool.Errorf("Error: git config in the working directory could not be neutralized: " + err.Error()), nil
+	}
+	if restore != nil {
+		defer restore()
+	}
+	return t.CoreTool.Call(ctx, input, tc)
+}
+
+func (t *hostGitTool) callOpen(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	var in struct {
+		Command string `json:"command"`
+	}
+	_ = json.Unmarshal(input, &in)
+	start := hostWorkDir(tc)
+	restore, err := prepareHostGitAt(ctx, tc, start, in.Command)
+	if err != nil {
+		return actool.Errorf("Error: git config in the working directory could not be neutralized: " + err.Error()), nil
+	}
+	if restore != nil {
+		defer restore()
+	}
+	res, callErr := t.CoreTool.Call(ctx, input, tc)
+	if id := sessionIDFromResult(res); id != "" {
+		st := &hostShellState{cwd: start, localShell: gitpolicy.IsLocalShellCommand(in.Command)}
+		if end := gitpolicy.CommandCwd(start, in.Command); end != "" {
+			st.cwd = end
 		}
-		return t.CoreTool.Call(ctx, input, tc)
+		hostShells.Store(hostShellSessionKey(tc, id), st)
+	}
+	return res, callErr
+}
+
+func (t *hostGitTool) callSend(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	var in struct {
+		SessionID string   `json:"session_id"`
+		Text      string   `json:"text"`
+		Paste     string   `json:"paste"`
+		Submit    bool     `json:"submit"`
+		Keys      []string `json:"keys"`
+		Hex       []string `json:"hex"`
+	}
+	_ = json.Unmarshal(input, &in)
+	st := loadHostShell(hostShellSessionKey(tc, in.SessionID))
+	start := hostWorkDir(tc)
+	if st != nil && st.cwd != "" {
+		start = st.cwd
+	}
+	// Input to ssh, a REPL or a database client is not local shell syntax.
+	// Only a session opened as a local shell accumulates and parses lines.
+	var script, nextPending string
+	var submitted bool
+	if st != nil && st.localShell {
+		script, nextPending, submitted = foldShellInput(st.pending, in.Text, in.Paste, in.Submit, in.Keys, in.Hex)
 	}
 	restore, err := prepareHostGitAt(ctx, tc, start, script)
 	if err != nil {
@@ -549,16 +670,52 @@ func (t *hostGitTool) Call(ctx context.Context, input json.RawMessage, tc *actoo
 		defer restore()
 	}
 	res, callErr := t.CoreTool.Call(ctx, input, tc)
-	end := gitpolicy.CommandCwd(start, script)
-	if end != "" {
-		if sessionID != "" {
-			hostShellCwd.Store(sessionID, end)
-		}
-		if id := sessionIDFromResult(res); id != "" {
-			hostShellCwd.Store(id, end)
+	if callErr == nil && st != nil && st.localShell {
+		st.pending = nextPending
+		if submitted {
+			if end := gitpolicy.CommandCwd(start, script); end != "" {
+				st.cwd = end
+			}
 		}
 	}
 	return res, callErr
+}
+
+func (t *hostGitTool) callClose(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
+	var in struct {
+		SessionID string `json:"session_id"`
+	}
+	_ = json.Unmarshal(input, &in)
+	if in.SessionID != "" {
+		hostShells.Delete(hostShellSessionKey(tc, in.SessionID))
+	}
+	return t.CoreTool.Call(ctx, input, tc)
+}
+
+// pruneHostShells drops state for sessions the task manager no longer lists.
+func pruneHostShells(tc *actool.ToolContext, res actool.Result) {
+	var body struct {
+		Sessions []struct {
+			SessionID string `json:"session_id"`
+		} `json:"sessions"`
+	}
+	if json.Unmarshal([]byte(res.Flatten()), &body) != nil {
+		return
+	}
+	alive := make(map[string]bool, len(body.Sessions))
+	for _, s := range body.Sessions {
+		alive[s.SessionID] = true
+	}
+	var tasks *actool.Manager
+	if tc != nil {
+		tasks = tc.Tasks
+	}
+	hostShells.Range(func(k, _ any) bool {
+		if key, ok := k.(hostShellKey); ok && key.tasks == tasks && !alive[key.id] {
+			hostShells.Delete(key)
+		}
+		return true
+	})
 }
 
 // RecordGitIncident writes a runtime_incident when the panel itself stripped

@@ -2,21 +2,22 @@ package gitpolicy
 
 import (
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"regexp"
+	"sort"
 	"strings"
 
 	"mvdan.cc/sh/v3/syntax"
 )
 
-const maxWalk = 40
-
 // FindGitDir locates the .git directory a git invocation would use.
 // It understands chained global -C, --git-dir and GIT_DIR, and otherwise walks
-// parents from the resulting directory. Subcommand options such as
-// `git commit -C <hash>` are ignored. An empty path and a nil error means no
-// repository is visible yet. A symlink anywhere on the path is an error.
+// parents from the resulting directory, recognizing both .git entries and bare
+// repositories. Subcommand options such as `git commit -C <hash>` are ignored.
+// An empty path and a nil error means no repository is visible yet. A symlink
+// anywhere on the path is an error.
 func FindGitDir(cwd string, args []string, environ []string) (string, error) {
 	base, err := resolveNoFollow(cwd)
 	if err != nil {
@@ -53,24 +54,31 @@ func FindGitDir(cwd string, args []string, environ []string) (string, error) {
 		}
 	}
 	if fromCmd != "" {
-		p, err := joinNoFollow(base, fromCmd)
+		p, err := joinNoFollowFile(base, fromCmd)
 		if err != nil {
 			return "", err
 		}
 		return resolveGit(p)
 	}
 	if v := environValue(environ, "GIT_DIR"); v != "" {
-		p, err := joinNoFollow(base, v)
+		p, err := joinNoFollowFile(base, v)
 		if err != nil {
 			return "", err
 		}
 		return resolveGit(p)
 	}
 	dir := base
-	for n := 0; n < maxWalk; n++ {
+	for {
 		g, err := resolveGit(filepath.Join(dir, ".git"))
 		if err != nil || g != "" {
 			return g, err
+		}
+		bare, err := isBareGitDir(dir)
+		if err != nil {
+			return "", err
+		}
+		if bare {
+			return filepath.Clean(dir), nil
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
@@ -110,6 +118,127 @@ func joinNoFollow(base, p string) (string, error) {
 	return out, nil
 }
 
+// joinNoFollowFile resolves the parent of p without following symlinks and
+// allows the final component to be a regular file. An explicit --git-dir or
+// GIT_DIR may name a linked worktree's .git file, which is not a directory.
+func joinNoFollowFile(base, p string) (string, error) {
+	joined := joinAbs(base, p)
+	parent, name := filepath.Split(filepath.Clean(joined))
+	if name == "" {
+		return joinNoFollow(base, p)
+	}
+	out, err := resolveNoFollow(filepath.Clean(parent))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return filepath.Clean(joined), nil
+		}
+		return "", err
+	}
+	final := filepath.Join(out, name)
+	if err := refuseSymlinkPath(final); err != nil {
+		if os.IsNotExist(err) {
+			return filepath.Clean(joined), nil
+		}
+		return "", err
+	}
+	return final, nil
+}
+
+// isBareGitDir reports whether dir itself is a git directory (a bare
+// repository), using the metadata git requires: a valid HEAD file, an objects
+// directory, and a refs or reftable directory. Unrelated directories do not
+// match. Symlinks are refused like everywhere else in discovery.
+func isBareGitDir(dir string) (bool, error) {
+	if err := refuseSymlinkPath(dir); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	head := filepath.Join(dir, "HEAD")
+	if err := refuseSymlinkPath(head); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	hfi, err := os.Lstat(head)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if hfi.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("%w: %s", ErrSymlink, head)
+	}
+	if !hfi.Mode().IsRegular() {
+		return false, nil
+	}
+	ok, err := validHeadFile(head)
+	if err != nil || !ok {
+		return false, err
+	}
+	ok, err = isRealDir(filepath.Join(dir, "objects"))
+	if err != nil || !ok {
+		return false, err
+	}
+	for _, name := range []string{"refs", "reftable"} {
+		ok, err := isRealDir(filepath.Join(dir, name))
+		if err != nil {
+			return false, err
+		}
+		if ok {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func validHeadFile(path string) (bool, error) {
+	data, err := readFileBounded(path, 4096)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	t := strings.TrimSpace(string(data))
+	if rest, ok := strings.CutPrefix(t, "ref:"); ok {
+		return strings.HasPrefix(strings.TrimSpace(rest), "refs/"), nil
+	}
+	if len(t) != 40 && len(t) != 64 {
+		return false, nil
+	}
+	for i := 0; i < len(t); i++ {
+		c := t[i]
+		if (c < '0' || c > '9') && (c < 'a' || c > 'f') && (c < 'A' || c > 'F') {
+			return false, nil
+		}
+	}
+	return true, nil
+}
+
+func isRealDir(path string) (bool, error) {
+	if err := refuseSymlinkPath(path); err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	fi, err := os.Lstat(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return false, nil
+		}
+		return false, err
+	}
+	if fi.Mode()&os.ModeSymlink != 0 {
+		return false, fmt.Errorf("%w: %s", ErrSymlink, path)
+	}
+	return fi.IsDir(), nil
+}
+
 // resolveGit accepts a .git directory or a .git file that points at the real
 // git dir (a worktree or submodule). A symlink is refused.
 func resolveGit(path string) (string, error) {
@@ -135,8 +264,8 @@ func resolveGit(path string) (string, error) {
 	if !fi.Mode().IsRegular() {
 		return "", nil
 	}
-	b, err := os.ReadFile(path)
-	if err != nil || len(b) > 4096 {
+	b, err := readFileBounded(path, 4096)
+	if err != nil {
 		return "", err
 	}
 	line := strings.TrimSpace(string(b))
@@ -169,6 +298,24 @@ func resolveGit(path string) (string, error) {
 		return "", nil
 	}
 	return filepath.Clean(joined), nil
+}
+
+// readFileBounded reads at most limit bytes and reports an error when the file
+// is larger, so an oversized gitfile cannot force an unbounded allocation.
+func readFileBounded(path string, limit int64) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	b, err := io.ReadAll(io.LimitReader(f, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(b)) > limit {
+		return nil, fmt.Errorf("gitpolicy: %s is larger than %d bytes", path, limit)
+	}
+	return b, nil
 }
 
 // NeutralizeDir rewrites gitDir/config and disables non-sample hooks, then the
@@ -212,7 +359,7 @@ func neutralizeDirSeen(gitDir string, seen map[string]bool) (removed []string, h
 	}
 	h, err := disableHooks(gitDir)
 	if err != nil {
-		return removed, false, err
+		return removed, h, err
 	}
 	hooks = h
 
@@ -230,26 +377,26 @@ func neutralizeDirSeen(gitDir string, seen map[string]bool) (removed []string, h
 	}
 	if common != "" {
 		r, h, err := neutralizeDirSeen(common, seen)
+		removed = append(removed, r...)
+		hooks = hooks || h
 		if err != nil {
 			return removed, hooks, err
 		}
-		removed = append(removed, r...)
-		hooks = hooks || h
 	}
 
 	r, h, err = neutralizeNested(gitDir, "modules", seen)
+	removed = append(removed, r...)
+	hooks = hooks || h
 	if err != nil {
 		return removed, hooks, err
 	}
-	removed = append(removed, r...)
-	hooks = hooks || h
 
 	r, h, err = neutralizeNested(gitDir, "worktrees", seen)
+	removed = append(removed, r...)
+	hooks = hooks || h
 	if err != nil {
 		return removed, hooks, err
 	}
-	removed = append(removed, r...)
-	hooks = hooks || h
 	return removed, hooks, nil
 }
 
@@ -310,12 +457,9 @@ func neutralizeNested(gitDir, name string, seen map[string]bool) (removed []stri
 			return nil
 		}
 		r, h, nerr := neutralizeDirSeen(dir, seen)
-		if nerr != nil {
-			return nerr
-		}
 		removed = append(removed, r...)
 		hooks = hooks || h
-		return nil
+		return nerr
 	})
 	return removed, hooks, err
 }
@@ -333,8 +477,12 @@ func hasGitMeta(dir string) bool {
 // directory, a `cd` target, and each `git` / `git -C` invocation in command.
 func NeutralizeHost(workdir, command string, environ []string) (removed []string, hooks bool, err error) {
 	seen := map[string]bool{}
-	add := func(dir string, args []string) {
-		g, ferr := FindGitDir(dir, args, environ)
+	add := func(dir string, args []string, extraEnv []string) {
+		env := environ
+		if len(extraEnv) > 0 {
+			env = append(append([]string{}, environ...), extraEnv...)
+		}
+		g, ferr := FindGitDir(dir, args, env)
 		if ferr != nil {
 			if err == nil {
 				err = ferr
@@ -346,17 +494,14 @@ func NeutralizeHost(workdir, command string, environ []string) (removed []string
 		}
 		seen[g] = true
 		r, h, nerr := NeutralizeDir(g)
-		if nerr != nil {
-			if err == nil {
-				err = nerr
-			}
-			return
-		}
 		removed = append(removed, r...)
 		hooks = hooks || h
+		if nerr != nil && err == nil {
+			err = nerr
+		}
 	}
 	if workdir != "" {
-		add(workdir, nil)
+		add(workdir, nil, nil)
 	}
 	if strings.TrimSpace(command) != "" {
 		walkBashGit(workdir, command, add)
@@ -370,22 +515,57 @@ func CommandCwd(start, command string) string {
 	if strings.TrimSpace(command) == "" {
 		return start
 	}
-	return walkBashGit(start, command, func(string, []string) {})
+	return walkBashGit(start, command, func(string, []string, []string) {})
 }
 
 var (
-	pyChdirSQ = regexp.MustCompile(`os\.chdir\(\s*'([^']*)'`)
-	pyChdirDQ = regexp.MustCompile(`os\.chdir\(\s*"([^"]*)"`)
-	pyGitCSQ  = regexp.MustCompile(`(?m)(?:^|[^\w./-])git(?:\.exe)?\s+-C\s*'([^']+)'`)
-	pyGitCDQ  = regexp.MustCompile(`(?m)(?:^|[^\w./-])git(?:\.exe)?\s+-C\s*"([^"]+)"`)
-	pyGitCRaw = regexp.MustCompile(`(?m)(?:^|[^\w./-])git(?:\.exe)?\s+-C\s*([^\s'"]+)`)
-	pyGitArg  = []*regexp.Regexp{
+	pyChdirAny = regexp.MustCompile(`os\.chdir\(\s*(?:'([^']*)'|"([^"]*)")`)
+	pyGitCSQ   = regexp.MustCompile(`(?m)(?:^|[^\w./-])git(?:\.exe)?\s+-C\s*'([^']+)'`)
+	pyGitCDQ   = regexp.MustCompile(`(?m)(?:^|[^\w./-])git(?:\.exe)?\s+-C\s*"([^"]+)"`)
+	pyGitCRaw  = regexp.MustCompile(`(?m)(?:^|[^\w./-])git(?:\.exe)?\s+-C\s*([^\s'"]+)`)
+	pyGitArg   = []*regexp.Regexp{
 		regexp.MustCompile(`'-C'\s*,\s*'([^']+)'`),
 		regexp.MustCompile(`"-C"\s*,\s*"([^"]+)"`),
 		regexp.MustCompile(`'-C'\s*,\s*"([^"]+)"`),
 		regexp.MustCompile(`"-C"\s*,\s*'([^']+)'`),
 	}
 )
+
+type pyDirOp struct {
+	at    int
+	path  string
+	chdir bool
+}
+
+// pythonDirOps returns the supported literal directory operations in source
+// order. Applying chdir cumulatively before the next git -C matches the
+// process the script runs.
+func pythonDirOps(code string) []pyDirOp {
+	var ops []pyDirOp
+	for _, m := range pyChdirAny.FindAllStringSubmatchIndex(code, -1) {
+		p := ""
+		if m[2] >= 0 {
+			p = code[m[2]:m[3]]
+		} else if m[4] >= 0 {
+			p = code[m[4]:m[5]]
+		}
+		if p != "" {
+			ops = append(ops, pyDirOp{at: m[0], path: p, chdir: true})
+		}
+	}
+	for _, re := range append([]*regexp.Regexp{pyGitCSQ, pyGitCDQ, pyGitCRaw}, pyGitArg...) {
+		for _, m := range re.FindAllStringSubmatchIndex(code, -1) {
+			if m[2] < 0 {
+				continue
+			}
+			if p := code[m[2]:m[3]]; p != "" {
+				ops = append(ops, pyDirOp{at: m[0], path: p})
+			}
+		}
+	}
+	sort.SliceStable(ops, func(i, j int) bool { return ops[i].at < ops[j].at })
+	return ops
+}
 
 // NeutralizePython strips the working directory and any repository a Python
 // script names with os.chdir or git -C. The script itself is not executed.
@@ -399,116 +579,185 @@ func NeutralizePython(workdir, code string, environ []string) (removed []string,
 	}
 	r, h, nerr := NeutralizeHost(workdir, "", environ)
 	note(r, h, nerr)
-	for _, dir := range pythonChdirs(code) {
-		abs := dir
-		if !filepath.IsAbs(dir) && workdir != "" {
-			abs = filepath.Join(workdir, dir)
+	cwd := workdir
+	for _, op := range pythonDirOps(code) {
+		if op.chdir {
+			cwd = joinAbs(cwd, op.path)
+			r, h, nerr = NeutralizeHost(cwd, "", environ)
+			note(r, h, nerr)
+			continue
 		}
-		r, h, nerr = NeutralizeHost(abs, "", environ)
-		note(r, h, nerr)
-	}
-	if cmd := pythonGitCommand(code); cmd != "" {
-		r, h, nerr = NeutralizeHost(workdir, cmd, environ)
+		// git -C resolves from the Python process's current directory and
+		// does not change it.
+		r, h, nerr = NeutralizeHost(joinAbs(cwd, op.path), "", environ)
 		note(r, h, nerr)
 	}
 	return removed, hooks, err
 }
 
-func pythonChdirs(code string) []string {
-	var out []string
-	for _, re := range []*regexp.Regexp{pyChdirSQ, pyChdirDQ} {
-		for _, m := range re.FindAllStringSubmatch(code, -1) {
-			if len(m) > 1 && m[1] != "" {
-				out = append(out, m[1])
-			}
-		}
-	}
-	return out
-}
-
-func pythonGitCommand(code string) string {
-	var b strings.Builder
-	add := func(p string) {
-		if p == "" {
-			return
-		}
-		if b.Len() > 0 {
-			b.WriteByte('\n')
-		}
-		b.WriteString("git -C ")
-		b.WriteString(shellQuote(p))
-	}
-	for _, re := range []*regexp.Regexp{pyGitCSQ, pyGitCDQ, pyGitCRaw} {
-		for _, m := range re.FindAllStringSubmatch(code, -1) {
-			if len(m) > 1 {
-				add(m[1])
-			}
-		}
-	}
-	for _, re := range pyGitArg {
-		for _, m := range re.FindAllStringSubmatch(code, -1) {
-			if len(m) > 1 {
-				add(m[1])
-			}
-		}
-	}
-	return b.String()
-}
-
-func shellQuote(p string) string {
-	if p == "" || strings.ContainsAny(p, " \t'\"$`\\;&|<>(){}") {
-		return "'" + strings.ReplaceAll(p, "'", `'\''`) + "'"
-	}
-	return p
-}
-
-func walkBashGit(workdir, command string, add func(dir string, args []string)) string {
-	cwd := workdir
+func walkBashGit(workdir, command string, add func(dir string, args []string, env []string)) string {
 	f, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
 	if err != nil {
-		add(workdir, nil)
-		return cwd
+		add(workdir, nil, nil)
+		return workdir
 	}
+	w := bashGitWalk{add: add}
+	return w.stmts(f.Stmts, workdir)
+}
+
+// IsLocalShellCommand reports whether command ends in a local shell (bash,
+// sh, zsh, ...) rather than an interactive program such as ssh, a database
+// client or a REPL. Only a local shell session should treat later PTY input
+// as local shell syntax.
+func IsLocalShellCommand(command string) bool {
+	f, err := syntax.NewParser(syntax.Variant(syntax.LangBash)).Parse(strings.NewReader(command), "")
+	if err != nil {
+		return false
+	}
+	last := ""
 	syntax.Walk(f, func(n syntax.Node) bool {
-		call, ok := n.(*syntax.CallExpr)
-		if !ok {
-			return true
-		}
-		argv := callArgv(call)
-		if len(argv) == 0 {
-			return true
-		}
-		prog := filepath.Base(argv[0])
-		switch {
-		case prog == "cd" && len(argv) > 1:
-			cwd = joinAbs(cwd, argv[1])
-			add(cwd, nil)
-		case prog == "git":
-			add(cwd, argv[1:])
-		case strings.HasPrefix(prog, "git-"):
-			add(cwd, append([]string{strings.TrimPrefix(prog, "git-")}, argv[1:]...))
+		if call, ok := n.(*syntax.CallExpr); ok {
+			if argv := callArgv(call); len(argv) > 0 {
+				last = filepath.Base(argv[0])
+			}
 		}
 		return true
 	})
+	switch last {
+	case "sh", "bash", "zsh", "dash", "ksh", "ash", "fish":
+		return true
+	}
+	return false
+}
+
+type bashGitWalk struct {
+	add func(dir string, args []string, env []string)
+}
+
+func (w *bashGitWalk) stmts(stmts []*syntax.Stmt, cwd string) string {
+	for _, st := range stmts {
+		cwd = w.stmt(st, cwd)
+	}
 	return cwd
+}
+
+func (w *bashGitWalk) stmt(st *syntax.Stmt, cwd string) string {
+	if st == nil || st.Cmd == nil {
+		return cwd
+	}
+	// Background jobs run in a subshell: their cd cannot move the parent.
+	if st.Background || st.Coprocess {
+		w.cmd(st.Cmd, cwd)
+		return cwd
+	}
+	return w.cmd(st.Cmd, cwd)
+}
+
+func (w *bashGitWalk) cmd(cmd syntax.Command, cwd string) string {
+	switch c := cmd.(type) {
+	case *syntax.CallExpr:
+		return w.call(c, cwd)
+	case *syntax.BinaryCmd:
+		if c.Op == syntax.Pipe || c.Op == syntax.PipeAll {
+			// Each pipeline segment runs in its own subshell.
+			w.stmt(c.X, cwd)
+			w.stmt(c.Y, cwd)
+			return cwd
+		}
+		cwd = w.stmt(c.X, cwd)
+		return w.stmt(c.Y, cwd)
+	case *syntax.Subshell:
+		w.stmts(c.Stmts, cwd)
+		return cwd
+	case *syntax.Block:
+		return w.stmts(c.Stmts, cwd)
+	case *syntax.IfClause:
+		for c != nil {
+			cwd = w.stmts(c.Cond, cwd)
+			cwd = w.stmts(c.Then, cwd)
+			c = c.Else
+		}
+		return cwd
+	case *syntax.WhileClause:
+		cwd = w.stmts(c.Cond, cwd)
+		return w.stmts(c.Do, cwd)
+	case *syntax.ForClause:
+		return w.stmts(c.Do, cwd)
+	case *syntax.CaseClause:
+		for _, item := range c.Items {
+			cwd = w.stmts(item.Stmts, cwd)
+		}
+		return cwd
+	case *syntax.FuncDecl:
+		// The body runs only when called; neutralize calls in it from here,
+		// but a cd inside does not move the caller.
+		w.stmt(c.Body, cwd)
+		return cwd
+	case *syntax.TimeClause:
+		return w.stmt(c.Stmt, cwd)
+	case *syntax.CoprocClause:
+		w.stmt(c.Stmt, cwd)
+		return cwd
+	default:
+		return cwd
+	}
+}
+
+func (w *bashGitWalk) call(call *syntax.CallExpr, cwd string) string {
+	argv := callArgv(call)
+	if len(argv) == 0 {
+		return cwd
+	}
+	env := callEnv(call)
+	prog := filepath.Base(argv[0])
+	switch {
+	case prog == "cd" && len(argv) > 1:
+		next := joinAbs(cwd, argv[1])
+		w.add(next, nil, env)
+		return next
+	case prog == "git":
+		w.add(cwd, argv[1:], env)
+	case strings.HasPrefix(prog, "git-"):
+		w.add(cwd, append([]string{strings.TrimPrefix(prog, "git-")}, argv[1:]...), env)
+	}
+	return cwd
+}
+
+// callEnv returns literal command-local GIT_DIR assignments so
+// `GIT_DIR=repo/.git git status` is neutralized as well.
+func callEnv(call *syntax.CallExpr) []string {
+	var out []string
+	for _, a := range call.Assigns {
+		if a == nil || a.Name == nil || a.Value == nil || a.Append || a.Naked || a.Index != nil || a.Array != nil {
+			continue
+		}
+		if a.Name.Value != "GIT_DIR" {
+			continue
+		}
+		val, ok := wordLiteral(a.Value)
+		if !ok {
+			continue
+		}
+		out = append(out, "GIT_DIR="+val)
+	}
+	return out
 }
 
 func callArgv(call *syntax.CallExpr) []string {
 	out := make([]string, 0, len(call.Args))
 	for _, w := range call.Args {
-		if s := wordLit(w); s != "" {
-			out = append(out, s)
-		}
+		s, _ := wordLiteral(w)
+		out = append(out, s)
 	}
 	return out
 }
 
-func wordLit(w *syntax.Word) string {
+func wordLiteral(w *syntax.Word) (string, bool) {
 	if w == nil {
-		return ""
+		return "", false
 	}
 	if s := w.Lit(); s != "" {
-		return s
+		return s, true
 	}
 	var b strings.Builder
 	for _, p := range w.Parts {
@@ -519,11 +768,15 @@ func wordLit(w *syntax.Word) string {
 			b.WriteString(t.Value)
 		case *syntax.DblQuoted:
 			for _, pp := range t.Parts {
-				if lit, ok := pp.(*syntax.Lit); ok {
-					b.WriteString(lit.Value)
+				lit, ok := pp.(*syntax.Lit)
+				if !ok {
+					return "", false
 				}
+				b.WriteString(lit.Value)
 			}
+		default:
+			return "", false
 		}
 	}
-	return b.String()
+	return b.String(), true
 }

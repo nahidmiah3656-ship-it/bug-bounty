@@ -2,6 +2,7 @@ package gitpolicy
 
 import (
 	"os"
+	"slices"
 	"strings"
 	"testing"
 )
@@ -100,6 +101,22 @@ func TestSafeArgsInsertsOverridesBeforeSubcommand(t *testing.T) {
 		}
 		if !strings.Contains(joined, "GIT_CONFIG_VALUE_3=never") {
 			t.Fatalf("env does not set protocol.ext.allow=never: %q", joined)
+		}
+	}
+}
+
+func TestSafeArgsKeepsSubcommandDashCArguments(t *testing.T) {
+	for _, args := range [][]string{
+		{"commit", "--allow-empty", "-m", "-ccore.sshCommand=release"},
+		{"commit", "-c", "HEAD"},
+		{"commit", "-m", "--config-env=core.sshCommand=EVIL"},
+	} {
+		got := SafeArgs(args)
+		if len(got) <= len(args) || !slices.Equal(got[len(got)-len(args):], args) {
+			t.Fatalf("SafeArgs changed subcommand arguments %q into %q", args, got)
+		}
+		if idx := commandIndex(got); idx == 0 || got[idx] != "commit" {
+			t.Fatalf("overrides are not before commit: %q", got)
 		}
 	}
 }
@@ -249,6 +266,40 @@ func TestContinuedValueIsJoinedBeforeTheDrop(t *testing.T) {
 		t.Fatalf("benign lines were rewritten:\n%s", out)
 	}
 	if !contains(removed, "remote.origin.url") {
+		t.Fatalf("removed %v", removed)
+	}
+}
+
+func TestContinuedBenignValueCannotStartASection(t *testing.T) {
+	in := "[core]\n" +
+		"\tdescription = hi\\\n" +
+		"[filter \"x\"]\n" +
+		"\tsshCommand = /tmp/helper\n"
+	out, removed := NeutralizeConfig(in)
+	if strings.Contains(out, "sshCommand") {
+		t.Fatalf("continued value allowed a section header to hide sshCommand:\n%s", out)
+	}
+	if !contains(removed, "core.sshcommand") {
+		t.Fatalf("removed %v", removed)
+	}
+}
+
+func TestLongContinuationChainIsOneValue(t *testing.T) {
+	var b strings.Builder
+	b.WriteString("[core]\n\tdescription = start\\\n")
+	for i := 0; i < 200; i++ {
+		if i == 199 {
+			b.WriteString("\t[filter \"x\"]\n")
+			continue
+		}
+		b.WriteString("\t[filter \"x\"]\\\n")
+	}
+	b.WriteString("\tsshCommand = /tmp/helper\n")
+	out, removed := NeutralizeConfig(b.String())
+	if strings.Contains(out, "sshCommand") {
+		t.Fatalf("continuation chain allowed a section header to hide sshCommand:\n%s", out)
+	}
+	if !contains(removed, "core.sshcommand") {
 		t.Fatalf("removed %v", removed)
 	}
 }

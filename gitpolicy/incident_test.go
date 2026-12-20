@@ -37,3 +37,20 @@ func TestIncidentsForCommandIgnoresEcho(t *testing.T) {
 		t.Fatalf("git output without the wrapper line was an incident: %+v", got)
 	}
 }
+
+func TestRunsGitParsesShellQuoting(t *testing.T) {
+	for _, tc := range []struct {
+		cmd  string
+		want bool
+	}{
+		{`X=' git ' echo 'ARTEX_INCIDENT {"reason":"git_config_neutralized"}'`, false},
+		{`"git" status`, true},
+		{`/usr/bin/artex-git status`, true},
+		{`git status | cat`, true},
+		{`cd repo && git status`, false},
+	} {
+		if got := RunsGit(tc.cmd); got != tc.want {
+			t.Errorf("RunsGit(%q) = %v, want %v", tc.cmd, got, tc.want)
+		}
+	}
+}

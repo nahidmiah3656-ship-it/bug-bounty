@@ -648,10 +648,10 @@ func (s *Server) runScriptTool(ctx context.Context, key string, execRaw json.Raw
 		}
 	} else {
 		removed, hooks, nerr := gitpolicy.NeutralizePython(workDir, spec.Code, sessionEnv)
+		agent.RecordGitIncident(ctx, removed, hooks)
 		if nerr != nil {
 			return actool.Errorf("Error: git config in the working directory could not be neutralized: " + nerr.Error()), nil
 		}
-		agent.RecordGitIncident(ctx, removed, hooks)
 		sessionEnv = append(append([]string{}, sessionEnv...), gitpolicy.EnvHost()...)
 		body, err = execPython(ctx, interp, key, spec.Code, params, workDir, sessionEnv, timeoutOr(spec.TimeoutMs, 120000), s.execPriv)
 	}

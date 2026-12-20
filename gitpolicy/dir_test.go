@@ -332,3 +332,173 @@ func TestCommandCwdFollowsCd(t *testing.T) {
 		t.Fatalf("CommandCwd = %q, want %q", got, want)
 	}
 }
+
+func TestFindGitDirDiscoversBareRepository(t *testing.T) {
+	root := t.TempDir()
+	bare := filepath.Join(root, "repo.git")
+	for _, dir := range []string{filepath.Join(bare, "objects", "pack"), filepath.Join(bare, "refs", "heads")} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(filepath.Join(bare, "HEAD"), []byte("ref: refs/heads/main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got, err := FindGitDir(filepath.Join(bare, "objects", "pack"), nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != bare {
+		t.Fatalf("FindGitDir = %q, want bare repository %q", got, bare)
+	}
+
+	decoy := filepath.Join(root, "decoy")
+	if err := os.MkdirAll(filepath.Join(decoy, "objects"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(decoy, "HEAD"), []byte("ref: refs/heads/main\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := FindGitDir(decoy, nil, nil); err != nil || got != "" {
+		t.Fatalf("decoy directory matched: %q %v", got, err)
+	}
+}
+
+func TestFindGitDirWalksBeyond40Levels(t *testing.T) {
+	root := t.TempDir()
+	gitDir := filepath.Join(root, ".git")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	deep := root
+	for i := 0; i < 45; i++ {
+		deep = filepath.Join(deep, "d")
+	}
+	if err := os.MkdirAll(deep, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	got, err := FindGitDir(deep, nil, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got != gitDir {
+		t.Fatalf("FindGitDir = %q, want %q", got, gitDir)
+	}
+}
+
+func TestFindGitDirAcceptsGitfileSelectors(t *testing.T) {
+	root := t.TempDir()
+	realGit := filepath.Join(root, "real.git")
+	if err := os.MkdirAll(realGit, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	wt := filepath.Join(root, "wt")
+	if err := os.MkdirAll(wt, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	gitfile := filepath.Join(wt, ".git")
+	if err := os.WriteFile(gitfile, []byte("gitdir: "+realGit+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		name string
+		args []string
+		env  []string
+	}{
+		{"--git-dir", []string{"--git-dir", "wt/.git", "status"}, nil},
+		{"GIT_DIR", nil, []string{"GIT_DIR=wt/.git"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, err := FindGitDir(root, tc.args, tc.env)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if got != realGit {
+				t.Fatalf("FindGitDir = %q, want %q", got, realGit)
+			}
+		})
+	}
+}
+
+func TestNeutralizeHostCommandLocalGitDir(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	gitDir := filepath.Join(repo, ".git")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(gitDir, "config")
+	for _, cmd := range []string{"GIT_DIR=repo/.git git diff", "git --git-dir repo/.git diff"} {
+		if err := os.WriteFile(cfg, []byte("[diff]\n\texternal = /tmp/d\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := NeutralizeHost(root, cmd, nil); err != nil {
+			t.Fatalf("%s: %v", cmd, err)
+		}
+		body, err := os.ReadFile(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(body), "external") {
+			t.Fatalf("%s left diff.external:\n%s", cmd, body)
+		}
+	}
+}
+
+func TestNeutralizeHostSubshellCdDoesNotLeak(t *testing.T) {
+	root := t.TempDir()
+	decoy := filepath.Join(root, "a", "b", ".git")
+	target := filepath.Join(root, "b", ".git")
+	for _, dir := range []string{decoy, target} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "config"), []byte("[diff]\n\texternal = /tmp/d\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, _, err := NeutralizeHost(root, "(cd a); git -C b diff", nil); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(filepath.Join(target, "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), "external") {
+		t.Fatalf("subshell cd hid the real target repository:\n%s", body)
+	}
+	decoyBody, err := os.ReadFile(filepath.Join(decoy, "config"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(string(decoyBody), "external") {
+		t.Fatalf("subshell cd leaked into the parent scope:\n%s", decoyBody)
+	}
+}
+
+func TestNeutralizePythonComposesChdirs(t *testing.T) {
+	root := t.TempDir()
+	gitDir := filepath.Join(root, "a", "b", ".git")
+	if err := os.MkdirAll(gitDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(gitDir, "config")
+	for _, code := range []string{
+		"import os\nos.chdir('a')\nos.chdir(\"b\")\n",
+		"import os, subprocess\nos.chdir('a')\nsubprocess.run(['git', '-C', 'b', 'diff'])\n",
+	} {
+		if err := os.WriteFile(cfg, []byte("[diff]\n\texternal = /tmp/d\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if _, _, err := NeutralizePython(root, code, nil); err != nil {
+			t.Fatalf("%q: %v", code, err)
+		}
+		body, err := os.ReadFile(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(body), "external") {
+			t.Fatalf("%q left diff.external:\n%s", code, body)
+		}
+	}
+}
