@@ -17,7 +17,7 @@ export PATH="$PWD/bin:$PATH"
 
 cat > bin/date <<'STUB'
 #!/usr/bin/env bash
-echo 20260102T030405Z
+echo "${STAMP:-20260102T030405Z}"
 STUB
 cat > bin/docker <<'STUB'
 #!/usr/bin/env bash
@@ -46,6 +46,11 @@ cat > bin/mv <<'STUB'
 #!/usr/bin/env bash
 if [ "${SCENARIO:-}" = rename-error ] && [[ "$2" == *.sql.gz ]]; then
   exit 1
+fi
+if [ "${SCENARIO:-}" = overlap ] && [[ "$2" == *.sql.gz ]]; then
+  # A second timestamp must not rotate the first archive mid-publication.
+  STAMP=20260102T030406Z SCENARIO=peer bash scripts/backup.sh --output-dir "$OUT" \
+    --with-data --keep 1 >rotation.log 2>&1 && touch rotation-won
 fi
 exec "$REAL_MV" "$@"
 STUB
@@ -77,12 +82,19 @@ SCENARIO=rename-error expect_failure --with-data
 
 echo existing > "$data"
 expect_failure --with-data
+expect_failure
 [ "$(cat "$data")" = existing ] || fail "existing data archive overwritten"
 rm "$data"
 
+# An orphan left by an interrupted run must not displace a complete pair.
+orphan="$OUT/artex-data-20260102T030407Z.tar.gz"
+echo orphan > "$orphan"
+touch -t 209901010000 "$orphan"
 SCENARIO=overlap backup --with-data
 [ -f peer.log ] || fail "competing backup was not attempted"
 [ ! -e peer-won ] || fail "two runs published the same timestamp"
+[ -f rotation.log ] || fail "competing rotation was not attempted"
+[ ! -e rotation-won ] || fail "another run rotated an in-progress pair"
 [ "$(gzip -dc "$db")" = "dump overlap" ] || fail "incorrect dump"
 [ "$(tar -xOzf "$data" data/note)" = payload ] || fail "incorrect archive"
 if [[ "$data" -nt "$db" || "$db" -nt "$data" ]]; then fail "rotation timestamps differ"; fi
@@ -90,4 +102,14 @@ if [[ "$data" -nt "$db" || "$db" -nt "$data" ]]; then fail "rotation timestamps 
 [ "$(find "$OUT" -mindepth 1 | wc -l)" -eq 2 ] || fail "staging files left behind"
 if backup >log 2>&1; then fail "existing dump accepted"; fi
 [ "$(gzip -dc "$db")" = "dump overlap" ] || fail "existing dump overwritten"
+
+# A dump-only run leaves archives alone. The next paired run fills spare
+# slots with the most recent unpaired archives.
+STAMP=20260102T030408Z backup
+[ -f "$data" ] || fail "dump-only run rotated data"
+echo orphan > "$orphan"
+touch -t 202501010000 "$orphan"
+STAMP=20260102T030409Z backup --with-data --keep 2
+[ -f "$data" ] && [ ! -e "$orphan" ] || fail "incorrect unpaired archive retention"
+[ -f "$OUT/artex-data-20260102T030409Z.tar.gz" ] || fail "missing paired archive"
 echo "ok: backup publication and rotation"

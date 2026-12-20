@@ -50,11 +50,11 @@ TS=$(date -u +%Y%m%dT%H%M%SZ)
 DB_OUT="$OUTPUT_DIR/artex-db-$TS.sql.gz"
 DATA_OUT="$OUTPUT_DIR/artex-data-$TS.tar.gz"
 
-# Reserve this timestamp before checking either destination. The staging
-# directory is on the same filesystem and outside both rotation globs.
-stage="$OUTPUT_DIR/.artex-backup-$TS"
+# One staging directory per destination doubles as a lock through rotation.
+# Otherwise another run can prune an archive before its dump is published.
+stage="$OUTPUT_DIR/.artex-backup.lock"
 if ! mkdir -m 700 "$stage"; then
-  echo "cannot reserve backup timestamp $TS in $OUTPUT_DIR" >&2
+  echo "cannot acquire $stage (check for a running or interrupted backup)" >&2
   exit 1
 fi
 trap 'rm -rf -- "$stage"' EXIT
@@ -62,7 +62,7 @@ if [ -e "$DB_OUT" ] || [ -L "$DB_OUT" ]; then
   echo "refusing to overwrite $DB_OUT" >&2
   exit 1
 fi
-if [ "$WITH_DATA" -eq 1 ] && { [ -e "$DATA_OUT" ] || [ -L "$DATA_OUT" ]; }; then
+if [ -e "$DATA_OUT" ] || [ -L "$DATA_OUT" ]; then
   echo "refusing to overwrite $DATA_OUT" >&2
   exit 1
 fi
@@ -105,8 +105,7 @@ if [ "$WITH_DATA" -eq 1 ]; then
     exit 1
   fi
   gzip -t "$stage/data.tar.gz"
-  # Rotation orders both lists by mtime. A slow tar must not make an
-  # older run's data outrank a newer run's dump.
+  # Give both files the same rotation timestamp.
   touch -r "$stage/dump.sql.gz" "$stage/data.tar.gz"
   mv "$stage/data.tar.gz" "$DATA_OUT"
 fi
@@ -123,12 +122,32 @@ if [ "$WITH_DATA" -eq 1 ]; then
   echo "wrote $DATA_OUT ($(du -h "$DATA_OUT" | cut -f1))"
 fi
 
+# After dump rotation at most KEEP archives have matching dumps. Give them
+# priority over newer orphans, then fill spare slots in the usual mtime order.
+paired_first() {
+  local archive stamp
+  local -a unpaired=()
+  while IFS= read -r archive; do
+    stamp=${archive##*/artex-data-}
+    if [ -f "$OUTPUT_DIR/artex-db-${stamp%.tar.gz}.sql.gz" ]; then
+      printf '%s\n' "$archive"
+    else
+      unpaired+=("$archive")
+    fi
+  done
+  if [ "${#unpaired[@]}" -gt 0 ]; then
+    printf '%s\n' "${unpaired[@]}"
+  fi
+}
+
 prune() {
-  ls -1t "$OUTPUT_DIR"/$1 2>/dev/null | tail -n +$((KEEP + 1)) | while IFS= read -r old; do
+  tail -n +$((KEEP + 1)) | while IFS= read -r old; do
     echo "pruning $old"
     rm -f "$old"
   done
 }
-prune 'artex-db-*.sql.gz'
-[ "$WITH_DATA" -eq 1 ] && prune 'artex-data-*.tar.gz'
+ls -1t "$OUTPUT_DIR"/artex-db-*.sql.gz | prune
+if [ "$WITH_DATA" -eq 1 ]; then
+  ls -1t "$OUTPUT_DIR"/artex-data-*.tar.gz | paired_first | prune
+fi
 echo "backup complete ($KEEP newest kept)"
