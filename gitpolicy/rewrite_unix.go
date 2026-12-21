@@ -27,6 +27,25 @@ func openErr(err error) error {
 	}
 }
 
+// lstatNoFollow stats the component name inside the directory already open as
+// fd, without following it, and reports ErrSymlink when the name is a link.
+//
+// The symlink test cannot be folded into the openat() in openWalk: when
+// O_DIRECTORY is set, Linux reports ENOTDIR for a symbolic link instead of
+// ELOOP, so an intermediate link surfaces as a plain "not a directory" failure
+// rather than as the symlink that discovery is documented to refuse. Lstat'ing
+// first also means a link is refused before ".." is allowed to traverse it.
+func lstatNoFollow(fd int, dir, name string) error {
+	var st unix.Stat_t
+	if err := unix.Fstatat(fd, name, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
+		return openErr(err)
+	}
+	if st.Mode&unix.S_IFMT == unix.S_IFLNK {
+		return fmt.Errorf("%w: %s", ErrSymlink, filepath.Join(dir, name))
+	}
+	return nil
+}
+
 func openDir(dir string) (int, error) {
 	return openWalk(dir, true)
 }
@@ -47,6 +66,7 @@ func openWalk(path string, mustDir bool) (int, error) {
 	if err != nil {
 		return -1, openErr(err)
 	}
+	cur := root
 	for i, p := range parts {
 		if p == "." {
 			continue
@@ -56,12 +76,17 @@ func openWalk(path string, mustDir bool) (int, error) {
 		if !last || mustDir {
 			flags |= unix.O_DIRECTORY
 		}
+		if err := lstatNoFollow(fd, cur, p); err != nil {
+			_ = unix.Close(fd)
+			return -1, err
+		}
 		nfd, err := unix.Openat(fd, p, flags, 0)
 		_ = unix.Close(fd)
 		if err != nil {
 			return -1, openErr(err)
 		}
 		fd = nfd
+		cur = filepath.Join(cur, p)
 	}
 	return fd, nil
 }
