@@ -163,21 +163,14 @@ func RunsGit(command string) bool {
 	return found
 }
 
-// IncidentsForCommand returns wrapper incidents in result only when command is
-// git. Any other command can print the same bytes; those are not incidents.
-// result is either the raw tool output or the JSON string the post-tool hook
-// receives.
-func IncidentsForCommand(command string, result []byte) []Incident {
+// IncidentsForCommand returns wrapper incidents from the separately captured
+// stderr of a Bash command that runs git. Callers must not pass combined tool
+// output: stdout can contain arbitrary repository-controlled text.
+func IncidentsForCommand(command string, stderr []byte) []Incident {
 	if !RunsGit(command) {
 		return nil
 	}
-	if len(result) > 0 && result[0] == '"' {
-		var text string
-		if err := json.Unmarshal(result, &text); err == nil {
-			result = []byte(text)
-		}
-	}
-	return parseIncidentLines(result)
+	return parseIncidentLines(stderr)
 }
 
 func parseIncidentLines(raw []byte) []Incident {

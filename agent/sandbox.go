@@ -247,6 +247,7 @@ func execInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 	}
 	resp, err := ex.Runner.Exec(ctx, info.TaskID, req)
 	if err == nil {
+		recordSandboxGitIncidents(ctx, argv, resp.Stderr)
 		recordSandboxProxy(info.TaskID, resp.ProxyRevision, resp.ProxyHosts...)
 	}
 	// A run deadline or task cancellation says nothing about runner health.
@@ -255,6 +256,24 @@ func execInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 		ex.OnUnavailable(info.TaskID, err)
 	}
 	return resp, err
+}
+
+func recordSandboxGitIncidents(ctx context.Context, argv []string, stderr string) {
+	if len(argv) < 3 || filepath.Base(argv[0]) != "bash" || argv[1] != "-c" {
+		return
+	}
+	for _, inc := range gitpolicy.IncidentsForCommand(argv[2], []byte(stderr)) {
+		raw, err := json.Marshal(inc)
+		if err != nil {
+			continue
+		}
+		intercept.EmitTaskActivity(ctx, db.Activity{
+			Kind:    "runtime_incident",
+			Tool:    "Bash",
+			Summary: inc.Summary(),
+			Detail:  string(raw),
+		})
+	}
 }
 
 // sandboxCapture is the capture state of an exec request: nil while capture is

@@ -1275,7 +1275,6 @@ func unixNanoOrZero(t *time.Time) int64 {
 
 func taskFromPG(pt *pgdb.Task, store *pgdb.ExplorationStore, ic *intercept.Interceptor) *Task {
 	workerGuard := guard.NewWithInterceptor(ic)
-	workerGuard.SetParseWrapperIncidents(agent.SandboxRequired())
 	t := &Task{
 		ID: strconv.FormatInt(pt.ID, 10), ExpID: pt.ExplorationID,
 		Name:       pt.Name,

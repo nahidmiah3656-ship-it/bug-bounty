@@ -19,8 +19,6 @@ import (
 	"sync"
 	"time"
 
-	"github.com/Autumn-27/artex/db"
-	"github.com/Autumn-27/artex/gitpolicy"
 	"github.com/Autumn-27/artex/intercept"
 	"github.com/Autumn-27/norma/hook"
 )
@@ -36,14 +34,13 @@ type AuditEntry struct {
 
 // Guard enforces the side-effect policy via agent-core hooks.
 type Guard struct {
-	mu                    sync.Mutex
-	audit                 []AuditEntry
-	attrib                map[string]int // failure attribution counts (Observer / G5)
-	reg                   *hook.Registry
-	interceptor           *intercept.Interceptor // optional; nil disables user-configured rules
-	targetOnly            bool                   // planner / main agent: built-in deny rules and target gate only, no user rules, no judge, no audit ring
-	parseWrapperIncidents bool                   // worker sandbox only: artex-git prints incidents on stderr; host output is untrusted
-	gate                  targetGate             // the target gate; nil without an interceptor
+	mu          sync.Mutex
+	audit       []AuditEntry
+	attrib      map[string]int // failure attribution counts (Observer / G5)
+	reg         *hook.Registry
+	interceptor *intercept.Interceptor // optional; nil disables user-configured rules
+	targetOnly  bool                   // planner / main agent: built-in deny rules and target gate only, no user rules, no judge, no audit ring
+	gate        targetGate             // the target gate; nil without an interceptor
 }
 
 // New creates a Guard without user-configured intercept rules (used for pentest
@@ -84,12 +81,6 @@ func (g *Guard) setGate(ic *intercept.Interceptor) {
 
 // Hooks returns the hook registry to attach to an agent session.
 func (g *Guard) Hooks() *hook.Registry { return g.reg }
-
-// SetParseWrapperIncidents enables recording of git wrapper incidents parsed
-// from Bash output. Only the worker sandbox runs artex-git and prints those
-// lines; on the host the panel records incidents directly, so arbitrary host
-// command output must not be able to claim one.
-func (g *Guard) SetParseWrapperIncidents(on bool) { g.parseWrapperIncidents = on }
 
 // Advisor is asked about a tool call once every check of the guard has let it
 // through, and may hold it back: message is then what the agent reads in place
@@ -485,23 +476,6 @@ func (g *Guard) postToolUse(ctx context.Context, ev hook.Event) hook.Result {
 	g.mu.Lock()
 	g.attrib[class]++
 	g.mu.Unlock()
-	// Only the sandbox worker wrapper's own stderr is trusted. Host commands
-	// record incidents directly, and their output (including a git log or
-	// show of a crafted commit) must not be able to fabricate one.
-	if g.parseWrapperIncidents {
-		for _, inc := range gitpolicy.IncidentsForCommand(toolAuditCommand(ev), ev.Result) {
-			raw, err := json.Marshal(inc)
-			if err != nil {
-				continue
-			}
-			intercept.EmitTaskActivity(ctx, db.Activity{
-				Kind:    "runtime_incident",
-				Tool:    ev.ToolName,
-				Summary: inc.Summary(),
-				Detail:  string(raw),
-			})
-		}
-	}
 	return hook.Result{}
 }
 
