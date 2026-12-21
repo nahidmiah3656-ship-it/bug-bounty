@@ -176,6 +176,42 @@ func TestJoinNoFollowChecksSymlinkBeforeDotDot(t *testing.T) {
 	}
 }
 
+// A symlink that is not the last component still has to be reported as a
+// symlink. Opening it with O_DIRECTORY makes Linux answer ENOTDIR, and the
+// wrapper's containment checks key off ErrSymlink.
+func TestResolveNoFollowRefusesIntermediateSymlink(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(root, "outside")
+	if err := os.MkdirAll(filepath.Join(outside, "inner"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skip("symlink: " + err.Error())
+	}
+	if _, err := resolveNoFollow(filepath.Join(link, "inner")); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("resolveNoFollow error = %v, want ErrSymlink", err)
+	}
+}
+
+func TestRefuseSymlinkPathRefusesIntermediateSymlink(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(root, "outside")
+	if err := os.MkdirAll(filepath.Join(outside, "inner"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(outside, "inner", "config"), []byte("[core]\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skip("symlink: " + err.Error())
+	}
+	if err := refuseSymlinkPath(filepath.Join(link, "inner", "config")); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("refuseSymlinkPath error = %v, want ErrSymlink", err)
+	}
+}
+
 func TestFindGitDirIgnoresCommitC(t *testing.T) {
 	root := t.TempDir()
 	gitDir := filepath.Join(root, ".git")
