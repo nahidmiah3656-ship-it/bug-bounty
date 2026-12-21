@@ -1,11 +1,23 @@
 package gitpolicy
 
 import (
+	"bytes"
 	"os"
+	"path/filepath"
 	"slices"
 	"strings"
 	"testing"
 )
+
+func TestReadNoFollowRejectsOversizedMetadata(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.WriteFile(filepath.Join(dir, "config"), bytes.Repeat([]byte("x"), maxGitPolicyMetadataBytes+1), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := readNoFollow(dir, "config"); err == nil || !strings.Contains(err.Error(), "larger than") {
+		t.Fatalf("oversized metadata error = %v", err)
+	}
+}
 
 func TestNeutralizeConfigDropsSameLineKeysAndNamedBypasses(t *testing.T) {
 	in := "" +
@@ -26,6 +38,8 @@ func TestNeutralizeConfigDropsSameLineKeysAndNamedBypasses(t *testing.T) {
 		"[diff]\n" +
 		"\talgorithm = histogram\n" +
 		"\texternal = /tmp/d\n" +
+		"[tar \"tar.gz\"]\n" +
+		"\tcommand = /tmp/archive\n" +
 		"[remote \"origin\"]\n" +
 		"\turl = ext::/bin/sh -c id\n" +
 		"\tproxy =\n" +
@@ -47,7 +61,7 @@ func TestNeutralizeConfigDropsSameLineKeysAndNamedBypasses(t *testing.T) {
 			t.Errorf("output still has %q\n%s", drop, out)
 		}
 	}
-	for _, want := range []string{"core.fsmonitor", "core.pager", "filter.x.smudge", "gpg.program", "protocol.ext.allow", "diff.png.textconv", "diff.external", "remote.origin.url"} {
+	for _, want := range []string{"core.fsmonitor", "core.pager", "filter.x.smudge", "gpg.program", "protocol.ext.allow", "diff.png.textconv", "diff.external", "tar.tar.gz.command", "remote.origin.url"} {
 		if !contains(removed, want) {
 			t.Errorf("removed %v lacks %s", removed, want)
 		}
@@ -89,6 +103,17 @@ func TestSafeArgsInsertsOverridesBeforeSubcommand(t *testing.T) {
 		t.Fatalf("clone --config kept a hostile key: %q", ct)
 	}
 	clone = SafeArgs([]string{
+		"clone", "--conf", "core.sshCommand=evil", "--conf=credential.helper=x",
+		"--conf", "user.name=Ada", "url",
+	})
+	ct = strings.Join(clone, " ")
+	if strings.Contains(ct, "sshCommand") || strings.Contains(ct, "credential.helper=x") {
+		t.Fatalf("clone --conf kept a hostile key: %q", ct)
+	}
+	if !strings.Contains(ct, "user.name=Ada") {
+		t.Fatalf("clone --conf dropped a benign key: %q", ct)
+	}
+	clone = SafeArgs([]string{
 		"clone", "-c", "core.sshCommand=evil", "-ccredential.helper=x",
 		"-c", "user.name=Ada", "url",
 	})
@@ -98,6 +123,22 @@ func TestSafeArgsInsertsOverridesBeforeSubcommand(t *testing.T) {
 	}
 	if !strings.Contains(ct, "user.name=Ada") {
 		t.Fatalf("clone -c dropped a benign key: %q", ct)
+	}
+	clone = SafeArgs([]string{
+		"clone", "-qc", "core.sshCommand=evil", "-qccredential.helper=x",
+		"-qc", "user.name=Ada", "url",
+	})
+	ct = strings.Join(clone, " ")
+	if strings.Contains(ct, "sshCommand") || strings.Contains(ct, "credential.helper=x") {
+		t.Fatalf("clone clustered -c kept a hostile key: %q", ct)
+	}
+	if !strings.Contains(ct, "user.name=Ada") {
+		t.Fatalf("clone clustered -c dropped a benign key: %q", ct)
+	}
+	clone = SafeArgs([]string{"-C", "--", "-c", "core.sshCommand=evil", "clone", "url"})
+	ct = strings.Join(clone, " ")
+	if strings.Contains(ct, "sshCommand") {
+		t.Fatalf("global option value confused the -- delimiter: %q", ct)
 	}
 	for _, env := range [][]string{Env(), EnvHost()} {
 		joined := strings.Join(env, "\n")

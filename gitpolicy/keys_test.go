@@ -66,6 +66,7 @@ func TestHostileTableDropsExternalToolPaths(t *testing.T) {
 	for _, key := range []string{
 		"difftool.vimdiff.path=./payload",
 		"mergetool.vimdiff.path=./payload",
+		"tar.tar.gz.command=./payload",
 	} {
 		if !hostileOverride(key) {
 			t.Errorf("external tool path was kept: %s", key)

@@ -12,7 +12,14 @@ func TestIncidentLineOmitsEnvValues(t *testing.T) {
 	if strings.Contains(line, "hunter2") {
 		t.Fatalf("incident line contains an env value: %s", line)
 	}
-	if !strings.Contains(line, "ARTEX_TEST_SECRET") {
+	wantName := false
+	for _, name := range envNames() {
+		if name == "ARTEX_TEST_SECRET" {
+			wantName = true
+			break
+		}
+	}
+	if wantName != strings.Contains(line, "ARTEX_TEST_SECRET") {
 		t.Fatalf("incident line dropped the env name: %s", line)
 	}
 	if !strings.Contains(line, "git_config_neutralized") || !strings.Contains(inc.Summary(), "not evidence of RCE") {
@@ -47,9 +54,11 @@ func TestRunsGitParsesShellQuoting(t *testing.T) {
 		{`"git" status`, true},
 		{`/usr/bin/artex-git status`, true},
 		{`git status | cat`, true},
+		{`git status >/dev/null; echo 'ARTEX_INCIDENT {"reason":"git_config_neutralized"}'`, false},
 		{`cd repo && git status`, false},
 		{`unused() { git status; }; printf '%s\n' 'ARTEX_INCIDENT'`, false},
 		{`unused() { git status; }; git status`, true},
+		{`git() { printf '%s\n' 'ARTEX_INCIDENT {"reason":"git_config_neutralized"}'; }; git`, false},
 	} {
 		if got := RunsGit(tc.cmd); got != tc.want {
 			t.Errorf("RunsGit(%q) = %v, want %v", tc.cmd, got, tc.want)

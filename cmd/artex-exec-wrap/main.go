@@ -222,13 +222,13 @@ func neutralizeCwdGit(argv []string) error {
 	}
 	command := shellCommand(argv)
 	removed, hooks, err := gitpolicy.NeutralizeHost(cwd, command, os.Environ())
-	if err != nil {
-		return err
-	}
 	if len(removed) > 0 || hooks {
 		if line := gitpolicy.NewIncident(removed, hooks).Line(); line != "" {
 			fmt.Fprintln(os.Stderr, line)
 		}
+	}
+	if err != nil {
+		return err
 	}
 	return nil
 }

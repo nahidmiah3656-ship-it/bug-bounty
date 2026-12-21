@@ -95,15 +95,51 @@ func RunsGit(command string) bool {
 	if err != nil {
 		return false
 	}
-	var prog string
-	found := false
+	shadowed := map[string]bool{}
 	syntax.Walk(f, func(n syntax.Node) bool {
-		if found {
+		if fn, ok := n.(*syntax.FuncDecl); ok {
+			if fn.Name != nil {
+				shadowed[filepath.Base(fn.Name.Value)] = true
+			}
 			return false
 		}
-		if _, ok := n.(*syntax.FuncDecl); ok {
+		return true
+	})
+	if shadowed["git"] || shadowed["artex-git"] {
+		return false
+	}
+	var executable *syntax.Stmt
+	for _, st := range f.Stmts {
+		if _, ok := st.Cmd.(*syntax.FuncDecl); ok {
+			continue
+		}
+		if executable != nil {
 			return false
 		}
+		executable = st
+	}
+	if executable == nil || executable.Background || executable.Coprocess || executable.Disown || executable.Negated {
+		return false
+	}
+	validCommand := true
+	syntax.Walk(executable.Cmd, func(n syntax.Node) bool {
+		switch n.(type) {
+		case *syntax.CmdSubst, *syntax.ProcSubst:
+			validCommand = false
+			return false
+		case *syntax.BinaryCmd:
+			if b := n.(*syntax.BinaryCmd); b.Op != syntax.Pipe && b.Op != syntax.PipeAll {
+				validCommand = false
+				return false
+			}
+		}
+		return validCommand
+	})
+	if !validCommand {
+		return false
+	}
+	found := false
+	syntax.Walk(executable.Cmd, func(n syntax.Node) bool {
 		call, ok := n.(*syntax.CallExpr)
 		if !ok {
 			return true
@@ -112,14 +148,19 @@ func RunsGit(command string) bool {
 		if len(argv) == 0 {
 			return true
 		}
-		prog = filepath.Base(argv[0])
-		found = true
-		return false
+		prog := filepath.Base(argv[0])
+		switch prog {
+		case "git", "artex-git":
+			found = true
+			return true
+		case "cat":
+			return true
+		default:
+			found = false
+			return false
+		}
 	})
-	if !found {
-		return false
-	}
-	return prog == "git" || prog == "artex-git"
+	return found
 }
 
 // IncidentsForCommand returns wrapper incidents in result only when command is

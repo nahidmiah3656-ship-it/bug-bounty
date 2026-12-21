@@ -52,6 +52,7 @@ var hostileKeys = []hostileKey{
 	{Section: "diff", Key: "external", Match: matchKey},
 	{Section: "diff", Key: "textconv", Match: matchKeySub},
 	{Section: "diff", Key: "command", Match: matchKeySub},
+	{Section: "tar", Key: "command", Match: matchKeySub},
 	{Section: "filter", Key: "smudge", Match: matchKey},
 	{Section: "filter", Key: "clean", Match: matchKey},
 	{Section: "filter", Key: "process", Match: matchKey},

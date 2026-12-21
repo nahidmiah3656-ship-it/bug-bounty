@@ -1,6 +1,7 @@
 package gitpolicy
 
 import (
+	"errors"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,7 +15,11 @@ func gitConfigGet(t *testing.T, git, file, key string) (string, bool) {
 	cmd := exec.Command(git, "config", "--file", file, "--get", key)
 	out, err := cmd.CombinedOutput()
 	if err != nil {
-		return "", false
+		var exitErr *exec.ExitError
+		if errors.As(err, &exitErr) && exitErr.ExitCode() == 1 {
+			return "", false
+		}
+		t.Fatalf("git config --get %s failed: %v\n%s", key, err, out)
 	}
 	return strings.TrimSpace(string(out)), true
 }
