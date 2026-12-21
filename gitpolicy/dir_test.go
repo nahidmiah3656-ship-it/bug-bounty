@@ -159,6 +159,23 @@ func TestFindGitDirRefusesSymlinkedGit(t *testing.T) {
 	}
 }
 
+func TestJoinNoFollowChecksSymlinkBeforeDotDot(t *testing.T) {
+	root := t.TempDir()
+	outside := filepath.Join(root, "outside")
+	target := filepath.Join(outside, "target")
+	if err := os.MkdirAll(target, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(outside, link); err != nil {
+		t.Skip("symlink: " + err.Error())
+	}
+	raw := strings.Join([]string{"link", "..", "target"}, string(os.PathSeparator))
+	if _, err := joinNoFollow(root, raw); !errors.Is(err, ErrSymlink) {
+		t.Fatalf("joinNoFollow error = %v, want ErrSymlink", err)
+	}
+}
+
 func TestFindGitDirIgnoresCommitC(t *testing.T) {
 	root := t.TempDir()
 	gitDir := filepath.Join(root, ".git")

@@ -48,8 +48,8 @@ func skipGlobal(args []string, i int) (int, bool) {
 		strings.HasPrefix(a, "--exec-path="),
 		strings.HasPrefix(a, "--list-cmds="):
 		return i + 1, true
-	case a == "--exec-path":
-		return i + 1, true
+	case a == "--exec-path" && i+1 < len(args):
+		return i + 2, true
 	case a == "-h", a == "-p", a == "-P", a == "-v",
 		a == "--help", a == "--version", a == "--paginate", a == "--no-pager",
 		a == "--html-path", a == "--man-path", a == "--info-path",
@@ -73,71 +73,25 @@ func SafeArgs(args []string) []string {
 	if cmdIdx < len(args) {
 		cmd = args[cmdIdx]
 	}
-	globalDelimiter := -1
-	for i := 0; i < cmdIdx; i++ {
-		next, ok := skipGlobal(args, i)
-		if ok && next > i+1 {
-			i = next - 1
-			continue
-		}
-		if args[i] == "--" {
-			globalDelimiter = i
-			break
-		}
-	}
 	filtered := make([]string, 0, len(args))
-	for i := 0; i < len(args); i++ {
-		a := args[i]
-		beforeCmd := i < cmdIdx
-		afterCmd := cmdIdx < len(args) && i > cmdIdx
-		switch {
-		case a == "--" && (i == globalDelimiter || afterCmd):
-			filtered = append(filtered, args[i:]...)
-			i = len(args)
-			continue
-		case beforeCmd && a == "-c" && i+1 < len(args):
-			if hostileOverride(args[i+1]) {
-				i++
+	for i := 0; i < cmdIdx; {
+		next, ok := skipGlobal(args, i)
+		if ok {
+			if hostileGlobalConfig(args[i], args[i:next]) {
+				i = next
 				continue
 			}
-		case beforeCmd && strings.HasPrefix(a, "-c") && len(a) > 2 && hostileOverride(a[2:]):
+			filtered = append(filtered, args[i:next]...)
+			i = next
 			continue
-		case beforeCmd && a == "--config-env" && i+1 < len(args):
-			if hostileOverride(args[i+1]) {
-				i++
-				continue
-			}
-		case beforeCmd && strings.HasPrefix(a, "--config-env=") && hostileOverride(strings.TrimPrefix(a, "--config-env=")):
-			continue
-		case afterCmd && (cmd == "clone" || cmd == "init") && a == "--config" && i+1 < len(args):
-			if hostileOverride(args[i+1]) {
-				i++
-				continue
-			}
-		case afterCmd && (cmd == "clone" || cmd == "init") && strings.HasPrefix(a, "--config=") && hostileOverride(strings.TrimPrefix(a, "--config=")):
-			continue
-		case afterCmd && cmd == "clone" && isCloneConfigLong(a):
-			if key, separate, ok := cloneConfigLongValue(a, args, i); ok {
-				if hostileOverride(key) {
-					if separate {
-						i++
-					}
-					continue
-				}
-			}
-		case afterCmd && cmd == "clone" && isCloneConfigCluster(a):
-			if key, separate, ok := cloneConfigClusterValue(a, args, i); ok {
-				if hostileOverride(key) {
-					if separate {
-						i++
-					}
-					continue
-				}
-			}
 		}
-		filtered = append(filtered, a)
+		filtered = append(filtered, args[i])
+		i++
 	}
-	insert := commandIndex(filtered)
+	insert := len(filtered)
+	if cmdIdx < len(args) {
+		filtered = append(filtered, filterCloneArgs(cmd, args[cmdIdx:])...)
+	}
 	overrides := safeOverrides(NoHooksDir)
 	out := make([]string, 0, len(filtered)+2*len(overrides))
 	out = append(out, filtered[:insert]...)
@@ -148,46 +102,201 @@ func SafeArgs(args []string) []string {
 	return out
 }
 
-func isCloneConfigLong(arg string) bool {
-	for _, prefix := range []string{"--config", "--conf"} {
-		if arg == prefix || strings.HasPrefix(arg, prefix+"=") {
-			return true
-		}
-	}
-	return false
-}
-
-func cloneConfigLongValue(arg string, args []string, i int) (string, bool, bool) {
-	for _, prefix := range []string{"--config", "--conf"} {
-		if strings.HasPrefix(arg, prefix+"=") {
-			return strings.TrimPrefix(arg, prefix+"="), false, true
-		}
-		if arg == prefix && i+1 < len(args) {
-			return args[i+1], true, true
-		}
-	}
-	return "", false, false
-}
-
-func isCloneConfigCluster(arg string) bool {
-	if len(arg) < 2 || arg[0] != '-' || strings.HasPrefix(arg, "--") {
+func hostileGlobalConfig(arg string, span []string) bool {
+	switch {
+	case arg == "-c" && len(span) == 2:
+		return hostileOverride(span[1])
+	case strings.HasPrefix(arg, "-c") && len(arg) > 2:
+		return hostileOverride(arg[2:])
+	case arg == "--config-env" && len(span) == 2:
+		return hostileOverride(span[1])
+	case strings.HasPrefix(arg, "--config-env="):
+		return hostileOverride(strings.TrimPrefix(arg, "--config-env="))
+	default:
 		return false
 	}
-	return strings.ContainsRune(arg[1:], 'c')
 }
 
-func cloneConfigClusterValue(arg string, args []string, i int) (string, bool, bool) {
-	pos := strings.IndexRune(arg[1:], 'c') + 1
-	if pos <= 0 {
+func filterCloneArgs(command string, args []string) []string {
+	if command != "clone" && command != "init" {
+		return append([]string(nil), args...)
+	}
+	out := append([]string(nil), args[:1]...)
+	for i := 1; i < len(args); {
+		arg := args[i]
+		if arg == "--" {
+			out = append(out, args[i:]...)
+			break
+		}
+		if strings.HasPrefix(arg, "--") {
+			name, value, hasValue := splitLongOption(arg)
+			canonical, negated, known := resolveCloneLongOption(name)
+			if known && canonical == "config" && !negated {
+				key := value
+				separate := false
+				if !hasValue {
+					if i+1 >= len(args) {
+						out = append(out, arg)
+						i++
+						continue
+					}
+					key = args[i+1]
+					separate = true
+				}
+				if hostileOverride(key) {
+					i++
+					if separate {
+						i++
+					}
+					continue
+				}
+				out = append(out, arg)
+				if separate {
+					out = append(out, key)
+					i += 2
+				} else {
+					i++
+				}
+				continue
+			}
+			out = append(out, arg)
+			i++
+			if known && !negated && cloneLongTakesValue(canonical) && !hasValue && i < len(args) {
+				out = append(out, args[i])
+				i++
+			}
+			continue
+		}
+		if strings.HasPrefix(arg, "-") && len(arg) > 1 {
+			kept, consumed, _ := filterShortCluster(arg, args, i)
+			out = append(out, kept...)
+			i += consumed
+			continue
+		}
+		out = append(out, arg)
+		i++
+	}
+	return out
+}
+
+func filterShortCluster(arg string, args []string, i int) (kept []string, consumed int, hostile bool) {
+	cluster := arg[1:]
+	consumed = 1
+	keptChars := make([]rune, 0, len(cluster))
+	for pos, r := range cluster {
+		if r == 'c' {
+			inline := cluster[pos+1:]
+			key := inline
+			separate := false
+			if inline == "" {
+				if i+1 >= len(args) {
+					keptChars = append(keptChars, r)
+					continue
+				}
+				key = args[i+1]
+				separate = true
+			}
+			if hostileOverride(key) {
+				hostile = true
+				if separate {
+					consumed++
+				}
+				break
+			}
+			if separate {
+				consumed++
+				kept = append(kept, arg, key)
+			} else {
+				kept = append(kept, arg)
+			}
+			return kept, consumed, false
+		}
+		keptChars = append(keptChars, r)
+		if shortOptionTakesValue(r) {
+			if pos+1 < len(cluster) || i+1 < len(args) {
+				if pos+1 == len(cluster) {
+					consumed++
+					kept = append(kept, arg, args[i+1])
+				} else {
+					kept = append(kept, arg)
+				}
+				return kept, consumed, false
+			}
+			kept = append(kept, arg)
+			return kept, consumed, false
+		}
+	}
+	if !hostile {
+		return append(kept, arg), consumed, false
+	}
+	if len(keptChars) > 0 {
+		kept = append(kept, "-"+string(keptChars))
+	}
+	return kept, consumed, true
+}
+
+func shortOptionTakesValue(r rune) bool {
+	switch r {
+	case 'b', 'o', 'u', 'j':
+		return true
+	default:
+		return false
+	}
+}
+
+func splitLongOption(arg string) (name, value string, hasValue bool) {
+	body := strings.TrimPrefix(arg, "--")
+	if before, after, ok := strings.Cut(body, "="); ok {
+		return before, after, true
+	}
+	return body, "", false
+}
+
+var cloneLongOptions = []string{
+	"also-filter-submodules", "bare", "branch", "bundle-uri", "checkout",
+	"config", "depth", "dissociate", "filter", "hardlinks", "jobs", "local",
+	"mirror", "no-hardlinks", "origin", "progress", "quiet", "receive-pack",
+	"recurse-submodules", "recursive", "reference", "reference-if-able",
+	"remote-submodules", "reject-shallow", "revision", "separate-git-dir",
+	"server-option", "shallow-exclude", "shallow-since", "shallow-submodules",
+	"shared", "single-branch", "sparse", "tags", "template", "upload-pack",
+	"verbose",
+}
+
+func resolveCloneLongOption(name string) (canonical string, negated, ok bool) {
+	negated = strings.HasPrefix(name, "no-")
+	if negated {
+		name = strings.TrimPrefix(name, "no-")
+	}
+	match := ""
+	for _, candidate := range cloneLongOptions {
+		if name == candidate {
+			return candidate, negated, true
+		}
+		if strings.HasPrefix(candidate, name) {
+			if match != "" && match != candidate {
+				return "", false, false
+			}
+			match = candidate
+		}
+	}
+	if match == "" {
 		return "", false, false
 	}
-	if pos+1 < len(arg) {
-		return arg[pos+1:], false, true
+	return match, negated, true
+}
+
+func cloneLongTakesValue(canonical string) bool {
+	switch canonical {
+	case "branch", "bundle-uri", "config", "depth", "filter", "jobs",
+		"origin", "receive-pack", "recursive", "recurse-submodules",
+		"reference", "reference-if-able", "revision", "separate-git-dir",
+		"server-option", "shallow-exclude", "shallow-since", "template",
+		"upload-pack":
+		return true
+	default:
+		return false
 	}
-	if i+1 < len(args) {
-		return args[i+1], true, true
-	}
-	return "", false, false
 }
 
 // HelperSubcommand maps a dashed git helper basename (git-upload-pack) to the

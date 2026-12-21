@@ -33,24 +33,27 @@ func openDir(dir string) (int, error) {
 }
 
 func openWalk(path string, mustDir bool) (int, error) {
-	path = filepath.Clean(path)
-	var fd int
-	var err error
-	if filepath.IsAbs(path) {
-		fd, err = unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY, 0)
-	} else {
-		fd, err = unix.Open(".", unix.O_RDONLY|unix.O_DIRECTORY, 0)
+	if !filepath.IsAbs(path) {
+		wd, err := os.Getwd()
+		if err != nil {
+			return -1, err
+		}
+		path = rawJoin(wd, path)
 	}
+	root, parts := rawPathParts(path)
+	if root == "" {
+		root = string(filepath.Separator)
+	}
+	fd, err := unix.Open(root, unix.O_RDONLY|unix.O_DIRECTORY, 0)
 	if err != nil {
 		return -1, openErr(err)
 	}
-	parts := strings.Split(path, string(os.PathSeparator))
 	for i, p := range parts {
-		if p == "" || p == "." {
+		if p == "." {
 			continue
 		}
 		last := i == len(parts)-1
-		flags := unix.O_RDONLY | unix.O_NOFOLLOW
+		flags := unix.O_RDONLY | unix.O_NOFOLLOW | unix.O_NONBLOCK
 		if !last || mustDir {
 			flags |= unix.O_DIRECTORY
 		}
@@ -70,52 +73,25 @@ func resolveNoFollow(path string) (string, error) {
 		return "", err
 	}
 	_ = unix.Close(fd)
+	if !filepath.IsAbs(path) {
+		path = rawJoin(".", path)
+	}
 	return filepath.Clean(path), nil
 }
 
-func refuseSymlinkPath(path string) error {
-	path = filepath.Clean(path)
-	var fd int
-	var err error
-	if filepath.IsAbs(path) {
-		fd, err = unix.Open("/", unix.O_RDONLY|unix.O_DIRECTORY, 0)
-	} else {
-		fd, err = unix.Open(".", unix.O_RDONLY|unix.O_DIRECTORY, 0)
-	}
+func resolveNoFollowJoin(base, path string) (string, error) {
+	fd, err := openWalk(rawJoin(base, path), true)
 	if err != nil {
-		return openErr(err)
+		return "", err
 	}
-	built := path[:0]
-	if filepath.IsAbs(path) {
-		built = "/"
-	} else {
-		built = "."
-	}
-	for _, p := range strings.Split(path, string(os.PathSeparator)) {
-		if p == "" || p == "." {
-			continue
-		}
-		var st unix.Stat_t
-		if err := unix.Fstatat(fd, p, &st, unix.AT_SYMLINK_NOFOLLOW); err != nil {
-			_ = unix.Close(fd)
-			return openErr(err)
-		}
-		child := filepath.Join(built, p)
-		if st.Mode&unix.S_IFMT == unix.S_IFLNK {
-			_ = unix.Close(fd)
-			return fmt.Errorf("%w: %s", ErrSymlink, child)
-		}
-		nfd, err := unix.Openat(fd, p, unix.O_RDONLY|unix.O_NOFOLLOW|unix.O_DIRECTORY, 0)
-		if err != nil {
-			_ = unix.Close(fd)
-			if errors.Is(err, unix.ENOTDIR) {
-				return nil
-			}
-			return openErr(err)
-		}
-		_ = unix.Close(fd)
-		fd = nfd
-		built = child
+	_ = unix.Close(fd)
+	return filepath.Clean(rawJoin(base, path)), nil
+}
+
+func refuseSymlinkPath(path string) error {
+	fd, err := openWalk(path, false)
+	if err != nil {
+		return err
 	}
 	_ = unix.Close(fd)
 	return nil

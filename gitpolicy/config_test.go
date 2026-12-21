@@ -140,6 +140,31 @@ func TestSafeArgsInsertsOverridesBeforeSubcommand(t *testing.T) {
 	if strings.Contains(ct, "sshCommand") {
 		t.Fatalf("global option value confused the -- delimiter: %q", ct)
 	}
+	clone = SafeArgs([]string{"clone", "--template", "--", "-c", "core.sshCommand=evil", "source", "dest"})
+	ct = strings.Join(clone, " ")
+	if strings.Contains(ct, "core.sshCommand=evil") {
+		t.Fatalf("clone option value was treated as a delimiter: %q", ct)
+	}
+	clone = SafeArgs([]string{"clone", "--", "--config", "core.sshCommand=evil", "source", "dest"})
+	ct = strings.Join(clone, " ")
+	if !strings.Contains(ct, "--config core.sshCommand=evil") {
+		t.Fatalf("clone delimiter arguments were changed: %q", ct)
+	}
+	clone = SafeArgs([]string{"clone", "--conf", "core.sshCommand=evil", "--co=credential.helper=x", "source", "dest"})
+	ct = strings.Join(clone, " ")
+	if strings.Contains(ct, "sshCommand") || strings.Contains(ct, "credential.helper=x") {
+		t.Fatalf("abbreviated clone config kept a hostile key: %q", ct)
+	}
+	clone = SafeArgs([]string{"clone", "-bc", "core.sshCommand=evil", "source", "dest"})
+	ct = strings.Join(clone, " ")
+	if !strings.Contains(ct, "-bc core.sshCommand=evil") {
+		t.Fatalf("short option value was mistaken for config: %q", ct)
+	}
+	clone = SafeArgs([]string{"clone", "-nc", "core.sshCommand=evil", "source", "dest"})
+	ct = strings.Join(clone, " ")
+	if strings.Contains(ct, "sshCommand") || !strings.Contains(ct, "-n") {
+		t.Fatalf("filtered short cluster lost unrelated options: %q", ct)
+	}
 	for _, env := range [][]string{Env(), EnvHost()} {
 		joined := strings.Join(env, "\n")
 		if strings.Contains(joined, "diff.external") || strings.Contains(joined, "sshCommand") {

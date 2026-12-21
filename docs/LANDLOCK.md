@@ -371,10 +371,14 @@ for, without the policy flag.
 restore the pre-upgrade dump into an empty database before starting it.
 Changes made after the backup will be absent from the restored database.
 
-**Runner rollback.** A runner that predates this feature neither writes nor updates the
-worker's mode marker (Docker label `artex.landlock`, Kubernetes annotation
-`artex.landlock`), and it starts commands without the policy flag, so the worker
-runs them unconfined. If you roll `artex-runner` back and later upgrade again, a
+**Runner rollback.** Roll `artex-runner` and the Helm chart back together.
+A runner that predates this feature neither writes nor updates the worker's
+mode marker (Docker label `artex.landlock`, Kubernetes annotation
+`artex.landlock`), so an older runner cannot create a worker that satisfies the
+new chart's admission policy. Before resuming task processing, create or replace
+a worker and confirm that it starts a command successfully. The older runner
+starts commands without the policy flag, so that worker runs them unconfined.
+If you roll `artex-runner` back and later upgrade again, a
 marked worker the old runner kept running still shows its original mode: replace
 that task's worker before relying on the stricter policy for sessions it holds.
 Workers the old runner created from scratch carry no marker and are replaced

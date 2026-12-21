@@ -67,27 +67,25 @@ func FindGitDir(cwd string, args []string, environ []string) (string, error) {
 		return resolveGit(p)
 	}
 	if operand := gitServiceOperand(args); operand != "" {
-		dir, err := joinNoFollow(base, operand)
+		primary, err := joinNoFollow(base, operand)
 		if err != nil {
 			return "", err
 		}
-		candidates := []string{dir}
-		if !strings.HasSuffix(strings.ToLower(operand), ".git") {
-			suffixed, err := joinNoFollow(base, operand+".git")
-			if err != nil {
-				return "", err
-			}
-			candidates = append(candidates, suffixed)
+		if g, err := resolveGit(filepath.Join(primary, ".git")); err != nil || g != "" {
+			return g, err
 		}
-		for _, candidate := range candidates {
-			g, err := resolveGit(filepath.Join(candidate, ".git"))
-			if err != nil || g != "" {
-				return g, err
-			}
-			bare, err := isBareGitDir(candidate)
-			if err != nil || bare {
-				return filepath.Clean(candidate), err
-			}
+		if bare, err := isBareGitDir(primary); err != nil || bare {
+			return filepath.Clean(primary), err
+		}
+		suffixed, err := joinNoFollow(base, operand+".git")
+		if err != nil {
+			return "", err
+		}
+		if g, err := resolveGit(filepath.Join(suffixed, ".git")); err != nil || g != "" {
+			return g, err
+		}
+		if bare, err := isBareGitDir(suffixed); err != nil || bare {
+			return filepath.Clean(suffixed), err
 		}
 		return "", nil
 	}
@@ -160,9 +158,52 @@ func joinAbs(base, p string) string {
 	return filepath.Join(base, p)
 }
 
+func rawJoin(base, p string) string {
+	p = filepath.FromSlash(p)
+	if filepath.IsAbs(p) {
+		return p
+	}
+	base = filepath.FromSlash(base)
+	return strings.TrimRight(base, `/\`) + string(filepath.Separator) + strings.TrimLeft(p, `/\`)
+}
+
+func rawPathParts(path string) (string, []string) {
+	path = filepath.FromSlash(path)
+	volume := filepath.VolumeName(path)
+	root := volume
+	rest := strings.TrimPrefix(path, volume)
+	if strings.HasPrefix(rest, string(filepath.Separator)) {
+		root += string(filepath.Separator)
+		rest = strings.TrimPrefix(rest, string(filepath.Separator))
+	} else if volume == "" && strings.HasPrefix(path, string(filepath.Separator)) {
+		root = string(filepath.Separator)
+		rest = strings.TrimPrefix(path, string(filepath.Separator))
+	}
+	parts := strings.FieldsFunc(rest, func(r rune) bool {
+		return r == rune(filepath.Separator) || (os.PathSeparator == '\\' && r == '/')
+	})
+	return root, parts
+}
+
+func rawSplitLast(path string) (parent, name string) {
+	path = filepath.FromSlash(path)
+	last := strings.LastIndexAny(path, string(filepath.Separator)+"/")
+	if last < 0 {
+		return "", path
+	}
+	name = path[last+1:]
+	parent = path[:last]
+	if parent == "" {
+		parent = string(filepath.Separator)
+	} else if strings.HasSuffix(parent, ":") {
+		parent += string(filepath.Separator)
+	}
+	return parent, name
+}
+
 func joinNoFollow(base, p string) (string, error) {
-	joined := joinAbs(base, p)
-	out, err := resolveNoFollow(joined)
+	joined := rawJoin(base, p)
+	out, err := resolveNoFollowJoin(base, p)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return filepath.Clean(joined), nil
@@ -176,12 +217,12 @@ func joinNoFollow(base, p string) (string, error) {
 // allows the final component to be a regular file. An explicit --git-dir or
 // GIT_DIR may name a linked worktree's .git file, which is not a directory.
 func joinNoFollowFile(base, p string) (string, error) {
-	joined := joinAbs(base, p)
-	parent, name := filepath.Split(filepath.Clean(joined))
+	joined := rawJoin(base, p)
+	parent, name := rawSplitLast(joined)
 	if name == "" {
 		return joinNoFollow(base, p)
 	}
-	out, err := resolveNoFollow(filepath.Clean(parent))
+	out, err := resolveNoFollow(parent)
 	if err != nil {
 		if os.IsNotExist(err) {
 			return filepath.Clean(joined), nil
@@ -331,7 +372,10 @@ func resolveGit(path string) (string, error) {
 	if target == "" {
 		return "", nil
 	}
-	joined := joinAbs(filepath.Dir(path), target)
+	joined, err := joinNoFollow(filepath.Dir(path), target)
+	if err != nil {
+		return "", err
+	}
 	if err := refuseSymlinkPath(joined); err != nil {
 		if os.IsNotExist(err) {
 			return "", nil
