@@ -18,32 +18,33 @@ func resolveNoFollow(path string) (string, error) {
 	return out, nil
 }
 
+func resolveNoFollowJoin(base, path string) (string, error) {
+	return walkNoFollow(rawJoin(base, path))
+}
+
 func refuseSymlinkPath(path string) error {
 	_, err := walkNoFollow(path)
 	return err
 }
 
 func walkNoFollow(path string) (string, error) {
-	path = filepath.Clean(path)
 	if !filepath.IsAbs(path) {
 		wd, err := os.Getwd()
 		if err != nil {
 			return "", err
 		}
-		path = filepath.Join(wd, path)
+		path = rawJoin(wd, path)
 	}
-	vol := filepath.VolumeName(path)
-	cur := vol + string(filepath.Separator)
-	rest := path[len(cur):]
-	if rest == path {
+	cur, parts := rawPathParts(path)
+	if cur == "" {
 		cur = string(filepath.Separator)
-		rest = strings.TrimPrefix(path, cur)
 	}
-	if rest == "" {
-		return filepath.Clean(cur), nil
-	}
-	for _, p := range strings.Split(rest, string(filepath.Separator)) {
-		if p == "" || p == "." {
+	for _, p := range parts {
+		if p == "." {
+			continue
+		}
+		if p == ".." {
+			cur = filepath.Dir(cur)
 			continue
 		}
 		next := filepath.Join(cur, p)
@@ -56,7 +57,7 @@ func walkNoFollow(path string) (string, error) {
 		}
 		cur = next
 	}
-	return cur, nil
+	return filepath.Clean(cur), nil
 }
 
 func walkNoFollowDirs(root string, fn func(string) error) error {
