@@ -98,7 +98,19 @@ func readNoFollow(dir, name string) ([]byte, error) {
 	if !fi.Mode().IsRegular() {
 		return nil, fmt.Errorf("gitpolicy: %s is not a regular file", name)
 	}
-	return os.ReadFile(p)
+	f, err := os.Open(p)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, maxGitPolicyMetadataBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(data)) > maxGitPolicyMetadataBytes {
+		return nil, fmt.Errorf("gitpolicy: %s is larger than %d bytes", name, maxGitPolicyMetadataBytes)
+	}
+	return data, nil
 }
 
 func writeNoFollow(dir, name string, data []byte) error {

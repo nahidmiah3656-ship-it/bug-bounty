@@ -344,6 +344,8 @@ func TestCommandCwdsKeepsEveryPossibleDirectory(t *testing.T) {
 		candidates []string
 	}{
 		{"top-level cd", "cd repo\ngit status", repo, []string{repo}},
+		{"cd option terminator", "cd -- repo\ngit status", repo, []string{repo}},
+		{"cd physical flag", "cd -P repo\ngit status", repo, []string{repo}},
 		{"skipped conditional cd", "false && cd other", "", []string{start, other}},
 		{"conditional cd in if", "if test -d other; then cd other; fi", "", []string{start, other}},
 		{"subshell cd does not leak", "(cd other); pwd", start, []string{start}},
@@ -436,6 +438,7 @@ func TestFindGitDirResolvesServiceOperand(t *testing.T) {
 		want string
 	}{
 		{[]string{"upload-pack", "repo.git"}, bare},
+		{[]string{"upload-pack", "repo"}, bare},
 		{[]string{"upload-pack", "--strict", "--timeout=5", "repo.git"}, bare},
 		{[]string{"upload-pack", "--", "repo.git"}, bare},
 		{[]string{"receive-pack", "worktree"}, gitDir},

@@ -71,13 +71,23 @@ func FindGitDir(cwd string, args []string, environ []string) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		g, err := resolveGit(filepath.Join(dir, ".git"))
-		if err != nil || g != "" {
-			return g, err
+		candidates := []string{dir}
+		if !strings.HasSuffix(strings.ToLower(operand), ".git") {
+			suffixed, err := joinNoFollow(base, operand+".git")
+			if err != nil {
+				return "", err
+			}
+			candidates = append(candidates, suffixed)
 		}
-		bare, err := isBareGitDir(dir)
-		if err != nil || bare {
-			return filepath.Clean(dir), err
+		for _, candidate := range candidates {
+			g, err := resolveGit(filepath.Join(candidate, ".git"))
+			if err != nil || g != "" {
+				return g, err
+			}
+			bare, err := isBareGitDir(candidate)
+			if err != nil || bare {
+				return filepath.Clean(candidate), err
+			}
 		}
 		return "", nil
 	}
@@ -1109,6 +1119,8 @@ type cwdSet struct {
 
 const maxCwdCandidates = 32
 
+const maxGitPolicyMetadataBytes = 4 << 20
+
 func newCwdSet(starts ...string) cwdSet {
 	s := cwdSet{exact: true}
 	for _, d := range starts {
@@ -1335,11 +1347,12 @@ func (w *bashGitWalk) call(call *syntax.CallExpr, in cwdSet) cwdSet {
 	prog := filepath.Base(argv[0])
 	switch {
 	case prog == "cd":
-		if len(argv) == 1 || argv[1] == "-" {
+		pathWord, ok := cdOperand(call.Args)
+		if !ok {
 			in.exact = false
 			return in
 		}
-		path, literal := wordLiteral(call.Args[1])
+		path, literal := wordLiteral(pathWord)
 		if !literal || path == "" {
 			in.exact = false
 			return in
@@ -1361,6 +1374,36 @@ func (w *bashGitWalk) call(call *syntax.CallExpr, in cwdSet) cwdSet {
 		}
 	}
 	return in
+}
+
+func cdOperand(args []*syntax.Word) (*syntax.Word, bool) {
+	afterOptions := false
+	for i := 1; i < len(args); i++ {
+		value, literal := wordLiteral(args[i])
+		if !literal {
+			return nil, false
+		}
+		if value == "--" {
+			afterOptions = true
+			i++
+			if i >= len(args) {
+				return nil, false
+			}
+			return args[i], true
+		}
+		if !afterOptions && value == "-" {
+			return nil, false
+		}
+		if !strings.HasPrefix(value, "-") {
+			return args[i], true
+		}
+		for _, flag := range value[1:] {
+			if !strings.ContainsRune("LPe@", flag) {
+				return nil, false
+			}
+		}
+	}
+	return nil, false
 }
 
 // callEnv returns literal command-local GIT_DIR assignments so

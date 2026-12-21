@@ -73,13 +73,25 @@ func SafeArgs(args []string) []string {
 	if cmdIdx < len(args) {
 		cmd = args[cmdIdx]
 	}
+	globalDelimiter := -1
+	for i := 0; i < cmdIdx; i++ {
+		next, ok := skipGlobal(args, i)
+		if ok && next > i+1 {
+			i = next - 1
+			continue
+		}
+		if args[i] == "--" {
+			globalDelimiter = i
+			break
+		}
+	}
 	filtered := make([]string, 0, len(args))
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		beforeCmd := i < cmdIdx
 		afterCmd := cmdIdx < len(args) && i > cmdIdx
 		switch {
-		case a == "--":
+		case a == "--" && (i == globalDelimiter || afterCmd):
 			filtered = append(filtered, args[i:]...)
 			i = len(args)
 			continue
@@ -104,13 +116,24 @@ func SafeArgs(args []string) []string {
 			}
 		case afterCmd && (cmd == "clone" || cmd == "init") && strings.HasPrefix(a, "--config=") && hostileOverride(strings.TrimPrefix(a, "--config=")):
 			continue
-		case afterCmd && cmd == "clone" && a == "-c" && i+1 < len(args):
-			if hostileOverride(args[i+1]) {
-				i++
-				continue
+		case afterCmd && cmd == "clone" && isCloneConfigLong(a):
+			if key, separate, ok := cloneConfigLongValue(a, args, i); ok {
+				if hostileOverride(key) {
+					if separate {
+						i++
+					}
+					continue
+				}
 			}
-		case afterCmd && cmd == "clone" && strings.HasPrefix(a, "-c") && len(a) > 2 && hostileOverride(a[2:]):
-			continue
+		case afterCmd && cmd == "clone" && isCloneConfigCluster(a):
+			if key, separate, ok := cloneConfigClusterValue(a, args, i); ok {
+				if hostileOverride(key) {
+					if separate {
+						i++
+					}
+					continue
+				}
+			}
 		}
 		filtered = append(filtered, a)
 	}
@@ -123,6 +146,48 @@ func SafeArgs(args []string) []string {
 	}
 	out = append(out, filtered[insert:]...)
 	return out
+}
+
+func isCloneConfigLong(arg string) bool {
+	for _, prefix := range []string{"--config", "--conf"} {
+		if arg == prefix || strings.HasPrefix(arg, prefix+"=") {
+			return true
+		}
+	}
+	return false
+}
+
+func cloneConfigLongValue(arg string, args []string, i int) (string, bool, bool) {
+	for _, prefix := range []string{"--config", "--conf"} {
+		if strings.HasPrefix(arg, prefix+"=") {
+			return strings.TrimPrefix(arg, prefix+"="), false, true
+		}
+		if arg == prefix && i+1 < len(args) {
+			return args[i+1], true, true
+		}
+	}
+	return "", false, false
+}
+
+func isCloneConfigCluster(arg string) bool {
+	if len(arg) < 2 || arg[0] != '-' || strings.HasPrefix(arg, "--") {
+		return false
+	}
+	return strings.ContainsRune(arg[1:], 'c')
+}
+
+func cloneConfigClusterValue(arg string, args []string, i int) (string, bool, bool) {
+	pos := strings.IndexRune(arg[1:], 'c') + 1
+	if pos <= 0 {
+		return "", false, false
+	}
+	if pos+1 < len(arg) {
+		return arg[pos+1:], false, true
+	}
+	if i+1 < len(args) {
+		return args[i+1], true, true
+	}
+	return "", false, false
 }
 
 // HelperSubcommand maps a dashed git helper basename (git-upload-pack) to the
