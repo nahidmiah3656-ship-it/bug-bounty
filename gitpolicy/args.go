@@ -64,7 +64,8 @@ func skipGlobal(args []string, i int) (int, bool) {
 
 // SafeArgs drops a caller -c, --config-env or clone --config that would turn a
 // code-executing key back on, then inserts the worker overrides immediately
-// before the subcommand. Git only accepts -c in that position. A helper
+// before the subcommand or a terminal global flag. Git accepts -c only before
+// the terminal global flags. A helper
 // invoked as git-upload-pack is rewritten by the wrapper into
 // `git -c ... upload-pack` before this runs.
 func SafeArgs(args []string) []string {
@@ -93,6 +94,14 @@ func SafeArgs(args []string) []string {
 		filtered = append(filtered, filterCloneArgs(cmd, args[cmdIdx:])...)
 	}
 	overrides := safeOverrides(NoHooksDir)
+	if cmdIdx == len(args) {
+		for i, arg := range filtered {
+			if terminalGlobalFlag(arg) {
+				insert = i
+				break
+			}
+		}
+	}
 	out := make([]string, 0, len(filtered)+2*len(overrides))
 	out = append(out, filtered[:insert]...)
 	for _, p := range overrides {
@@ -100,6 +109,15 @@ func SafeArgs(args []string) []string {
 	}
 	out = append(out, filtered[insert:]...)
 	return out
+}
+
+func terminalGlobalFlag(arg string) bool {
+	switch arg {
+	case "-h", "-v", "--help", "--version":
+		return true
+	default:
+		return false
+	}
 }
 
 func hostileGlobalConfig(arg string, span []string) bool {

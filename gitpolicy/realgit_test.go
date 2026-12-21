@@ -77,6 +77,32 @@ func TestRealGitStatusWithSafeArgs(t *testing.T) {
 	}
 }
 
+func TestRealGitVersionWithSafeArgs(t *testing.T) {
+	git := gitBin(t)
+	for _, args := range [][]string{{"--version"}, {"-v"}, {"-C", t.TempDir(), "--version"}} {
+		got := SafeArgs(args)
+		versionAt := -1
+		for i, arg := range got {
+			if arg == "--version" || arg == "-v" {
+				versionAt = i
+				break
+			}
+		}
+		if versionAt < 0 {
+			t.Fatalf("SafeArgs(%q) dropped the version flag: %q", args, got)
+		}
+		for i, arg := range got {
+			if arg == "-c" && i+1 < len(got) && i+2 > versionAt {
+				t.Fatalf("SafeArgs(%q) placed an override after the version flag: %q", args, got)
+			}
+		}
+		out := runGit(t, git, realGitEnv(), got...)
+		if !strings.Contains(out, "git version") {
+			t.Fatalf("git %q output = %q, want version", got, out)
+		}
+	}
+}
+
 func TestRealGitUploadPackWithSafeArgs(t *testing.T) {
 	git := gitBin(t)
 	dir := t.TempDir()
