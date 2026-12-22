@@ -23,6 +23,16 @@ All notable changes to this project are documented in this file. The format is b
 
 ### Security
 
+- **`sendemail.smtpServer` is removed from repository config.** A value that is an absolute path is a command Git runs, not an SMTP host. The other send-email command keys were already stripped.
+
+- **Repository config can no longer turn off HTTPS certificate checks.** `http.sslCAInfo` was already removed, but `http.sslVerify` set to false (including for one URL) skips verification, and `http.sslCAPath` is the directory form of the CA file. Both are removed. The wrapper also drops `GIT_SSL_NO_VERIFY` and `GIT_SSL_CAPATH`. `GIT_SSL_CAINFO` stays, because the worker points it at the task CA.
+
+- **A per-remote proxy in repository config is removed.** `http.proxy` was already stripped, but `remote.<name>.proxy` overrides it. Any value is removed, including an empty one, which would turn the worker HTTP proxy off for that remote.
+
+- **The worker git override sets `protocol.ext.allow` to `never`, and more command keys are removed from repository config.** An empty value is not a legal allow setting: Git reports it as an unknown value when a command consults the key, which does not mean the external helper is forbidden. `gc.recentObjectsHook`, `imap.tunnel`, `guitool.<name>.cmd`, `hook.<name>.command`, `sendemail.ccCmd`, `sendemail.headerCmd`, `sendemail.toCmd` and `trailer.<alias>.command` are stripped. A submodule URL is stripped only when it uses the `ext::` helper, the same rule as a remote URL.
+
+- **Git helpers and continued config values can no longer skip the worker git wrapper.** `git-upload-pack`, `git-receive-pack` and `git-upload-archive` in the worker image point at `artex-git`, so a hard link of the real git binary is not left on `PATH`. A config value continued with a trailing backslash is joined before hostile keys are removed, so `url = ex\` / `t::/bin/sh` is treated as `ext::`. `config.worktree` is stripped even when `extensions.worktreeConfig` lives only in the common config, including a linked worktree that has no `config` file. On the host, a Python tool's `os.chdir` and `git -C` are neutralized with the script, and interactive `shell_send` text is neutralized from the session's last directory instead of only the directory where the shell was opened.
+
 - **Capabilities are shown to the planner inside the data frame.** `capabilities_held`, `capabilities_required` and `capabilities_closed` were in the plain part of the planner's overview. Workers now write to that ledger, and their words can come from a target, so the three lists moved into the data envelope with the other derived fields.
 
 - **Linux Landlock for worker commands.** Workers can restrict filesystem access for commands and their descendants. The policy also grants execute access to bundled skills and read-only extra binds. The bytecode cache inherits it from `/usr`, subject to mount options and file permissions. When Landlock is unavailable, the default `ARTEX_LANDLOCK=enforce` warns on stderr and continues. [Interactive sessions](docs/LANDLOCK.md#interactive-sessions) may omit that warning. `required` fails closed and `off` disables the policy. See [the sandbox overview](docs/SANDBOX.md) for scope and limits.

@@ -25,6 +25,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Autumn-27/artex/gitpolicy"
 )
 
 // DockerConfig configures the DockerBackend for artex-runner.
@@ -117,6 +119,10 @@ type taskContainers struct {
 	// reconcile a worker it never created.
 	workerLandlock  string
 	workerModeKnown bool
+	// workerGitEnv is the gitpolicy.Env fingerprint the worker container was
+	// created with, from its label (empty for a worker created before the label
+	// existed). A runner whose environment differs replaces the worker.
+	workerGitEnv    string
 	proxyID         string
 	netName         string
 	scopeHash       string
@@ -482,6 +488,7 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 			tc.workerCapture = c.Labels[labelCaptureCA] == "1"
 			tc.workerRecovered = true
 			tc.workerLandlock = c.Labels[LabelLandlock]
+			tc.workerGitEnv = c.Labels[LabelGitEnv]
 			tc.workerModeKnown = true
 		case ComponentProxy:
 			// Its scope and never-list are not known here, and a runner update
@@ -1602,6 +1609,21 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 		tc.workerExtraHosts = ""
 		tc.workerRecovered = false
 		tc.workerLandlock = ""
+		tc.workerGitEnv = ""
+	}
+	// The Git override environment is part of the worker's contract too: a
+	// worker created by a runner whose gitpolicy.Env() differed (including one
+	// that predates the marker) lacks the current protections. Replace it;
+	// /workspace survives.
+	if tc.workerID != "" && tc.workerModeKnown && tc.workerGitEnv != gitpolicy.EnvFingerprint() {
+		log.Printf("[runner] task %s: replacing worker %s created with git_env=%q for configured %q", taskID, tc.workerID, tc.workerGitEnv, gitpolicy.EnvFingerprint())
+		if err := b.removeContainer(ctx, tc.workerID); err != nil {
+			return nil, err
+		}
+		tc.workerID = ""
+		tc.workerExtraHosts = ""
+		tc.workerRecovered = false
+		tc.workerGitEnv = ""
 	}
 
 	if tc.scopeHash == sh && tc.proxyExtraHosts == extraHostsHash {
@@ -1791,6 +1813,7 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 			"PYTHONPYCACHEPREFIX=" + WorkerPycachePrefix,
 			"PYTHONDONTWRITEBYTECODE=1",
 			"PYTHONNOUSERSITE=1",
+			"GIT_EXEC_PATH=" + gitpolicy.ExecPath,
 			"HTTP_PROXY=" + proxyURL,
 			"HTTPS_PROXY=" + proxyURL,
 			"ALL_PROXY=" + socksURL,
@@ -1814,6 +1837,7 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 				LabelComponent: ComponentWorker,
 				LabelManagedBy: ManagedByRunner,
 				LabelLandlock:  b.LandlockMode(),
+				LabelGitEnv:    gitpolicy.EnvFingerprint(),
 			},
 			"HostConfig": map[string]any{
 				"ReadonlyRootfs": true,
@@ -1843,6 +1867,9 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 		if skills := b.workerSkillsBind(ctx); skills != "" {
 			hc := workerSpec["HostConfig"].(map[string]any)
 			hc["Binds"] = append(hc["Binds"].([]string), skills)
+		}
+		for _, kv := range gitpolicy.Env() {
+			workerSpec["Env"] = append(workerSpec["Env"].([]string), kv)
 		}
 		withCapture := b.cfg.CaptureUpstream != ""
 		if withCapture {
@@ -1879,6 +1906,7 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 		tc.workerRecovered = false
 		tc.workerLandlock = b.LandlockMode()
 		tc.workerModeKnown = true
+		tc.workerGitEnv = gitpolicy.EnvFingerprint()
 	}
 
 	return tc, nil
@@ -2422,6 +2450,7 @@ func (b *DockerBackend) clearWorkerID(tc *taskContainers, workerID string) {
 		cur.workerID = ""
 		cur.workerExtraHosts = ""
 		cur.workerRecovered = false
+		cur.workerGitEnv = ""
 	}
 	b.mu.Unlock()
 }
