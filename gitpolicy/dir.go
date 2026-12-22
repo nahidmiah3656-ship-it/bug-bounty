@@ -1326,20 +1326,85 @@ func IsLocalShellCommand(command string) bool {
 	if err != nil {
 		return false
 	}
-	last := ""
+	var lastArgv []string
 	syntax.Walk(f, func(n syntax.Node) bool {
 		if call, ok := n.(*syntax.CallExpr); ok {
 			if argv := callArgv(call); len(argv) > 0 {
-				last = filepath.Base(argv[0])
+				lastArgv = argv
 			}
 		}
 		return true
 	})
+	last := localShellProgram(lastArgv)
 	switch last {
 	case "sh", "bash", "zsh", "dash", "ksh", "ash", "fish":
 		return true
 	}
 	return false
+}
+
+// localShellProgram unwraps transparent command launchers without treating
+// arbitrary interactive programs (such as ssh) as local shells.
+func localShellProgram(argv []string) string {
+	for len(argv) > 0 {
+		program := filepath.Base(argv[0])
+		switch program {
+		case "env":
+			argv = envCommand(argv[1:])
+		case "command", "nohup":
+			argv = argv[1:]
+		default:
+			return strings.TrimPrefix(program, "-")
+		}
+	}
+	return ""
+}
+
+// envCommand skips common env options and NAME=VALUE assignments, returning
+// the command env will exec. Unknown options are left unclassified rather than
+// guessed, which keeps remote and interactive sessions out of local parsing.
+func envCommand(args []string) []string {
+	for i := 0; i < len(args); {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			return args[i+1:]
+		case arg == "-i", arg == "--ignore-environment":
+			i++
+		case arg == "-u", arg == "--unset", arg == "-C", arg == "--chdir", arg == "--argv0":
+			if i+1 >= len(args) {
+				return nil
+			}
+			i += 2
+		case strings.HasPrefix(arg, "--unset="), strings.HasPrefix(arg, "--chdir="), strings.HasPrefix(arg, "--argv0="):
+			i++
+		case strings.HasPrefix(arg, "-"):
+			if len(arg) > 2 && (strings.HasPrefix(arg, "-u") || strings.HasPrefix(arg, "-C")) {
+				i++
+				continue
+			}
+			return nil
+		case isEnvAssignment(arg):
+			i++
+		default:
+			return args[i:]
+		}
+	}
+	return nil
+}
+
+func isEnvAssignment(arg string) bool {
+	key, _, ok := strings.Cut(arg, "=")
+	if !ok || key == "" {
+		return false
+	}
+	for i, r := range key {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || (i > 0 && r >= '0' && r <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 type bashGitWalk struct {

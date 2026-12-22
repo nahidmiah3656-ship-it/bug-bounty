@@ -913,3 +913,24 @@ subprocess.run(("git", "-C", "repo", "status"))
 		}
 	}
 }
+
+func TestIsLocalShellCommandThroughEnvLauncher(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		want    bool
+	}{
+		{"env TERM=xterm bash --norc", true},
+		{"env -i TERM=xterm /bin/bash --norc", true},
+		{"env -- bash --norc", true},
+		{"command env TERM=xterm bash --norc", true},
+		{"env TERM=xterm ssh user@example.test", false},
+		{"ssh user@example.test bash", false},
+		{"env -S 'bash --norc'", false}, // unsupported env split-string form is not guessed.
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			if got := IsLocalShellCommand(tc.command); got != tc.want {
+				t.Fatalf("IsLocalShellCommand(%q) = %v, want %v", tc.command, got, tc.want)
+			}
+		})
+	}
+}
