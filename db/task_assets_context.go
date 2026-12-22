@@ -21,6 +21,62 @@ context_tasks AS (
   WHERE relation.task_id=$1
 )`
 
+// context_domain_rows is the domain-bearing scope active in the current task
+// context (current task plus direct source tasks). Shared-IP matching uses it
+// only to corroborate that a named host already belongs to declared scope.
+// IP/CIDR network grants are applied only by the current task's own scope rows,
+// not inherited from direct sources.
+const contextDomainRowsDeclaredCTE = `context_domain_rows AS (
+  SELECT ts.*
+  FROM task_scope ts
+  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  WHERE ` + declaredScopeFilter + `
+)`
+
+// contextDomainRowsApprovedCTE is the operator-approved variant used by the
+// read paths whose scope_rows only include approved rows.
+const contextDomainRowsApprovedCTE = `context_domain_rows AS (
+  SELECT ts.*
+  FROM task_scope ts
+  JOIN context_tasks ctx ON ctx.task_id=ts.task_id
+  WHERE ts.approved_by_operator=true AND ` + declaredScopeFilter + `
+)`
+
+// Hostname comparisons go through the same normalization as DomainKey (trim
+// whitespace, lowercase, drop trailing dots) so an imported URL such as
+// https://api.example.com./ still matches its approved exact_host row.
+const (
+	normAssetDomain     = `rtrim(lower(btrim(a.domain)), '.')`
+	normAssetRootDomain = `rtrim(lower(btrim(a.root_domain)), '.')`
+	normScopeDomain     = `rtrim(lower(btrim(ds.domain)), '.')`
+)
+
+// ipScopeAssetBelongsToContext keeps an ip/cidr scope match from pulling
+// unrelated global assets that merely share a CDN/edge IP with the task's
+// target. Assets that are IP-literal, associated with the task context, or
+// covered by a declared domain scope row in context_domain_rows still match;
+// named services from another target on the same shared IP do not.
+const ipScopeAssetBelongsToContext = `(
+  a.domain IS NULL OR try_inet(` + normAssetDomain + `) IS NOT NULL
+  OR EXISTS (SELECT 1 FROM context_tasks ctx WHERE ctx.task_id = ANY(a.task_ids))
+  OR EXISTS (
+    SELECT 1 FROM context_domain_rows ds
+    WHERE ` + normScopeDomain + ` <> ''
+      AND (
+        (ds.kind = 'exact_host' AND ` + normAssetDomain + ` = ` + normScopeDomain + `)
+        OR (
+          ds.kind IN ('root_domain','subdomain')
+          AND (
+            ` + normAssetDomain + ` = ` + normScopeDomain + `
+            OR ` + normAssetRootDomain + ` = ` + normScopeDomain + `
+            OR (a.domain IS NOT NULL AND right(` + normAssetDomain + `, length(` + normScopeDomain + `)+1) = '.' || ` + normScopeDomain + `)
+            OR (a.root_domain IS NOT NULL AND right(` + normAssetRootDomain + `, length(` + normScopeDomain + `)+1) = '.' || ` + normScopeDomain + `)
+          )
+        )
+      )
+  )
+)`
+
 const contextCoverageCTE = directTaskContextCTE + `,
 task_companies AS (
   SELECT DISTINCT ts.company_id
@@ -34,6 +90,7 @@ scope_rows AS (
   JOIN context_tasks ctx ON ctx.task_id=ts.task_id
   WHERE ` + declaredScopeFilter + `
 ),
+` + contextDomainRowsDeclaredCTE + `,
 ` + coverageScopeMatches + `,
 target AS (
   SELECT a.id, a.type, a.label
@@ -67,8 +124,10 @@ tested AS (
 // direct source tasks') operator-approved scope — membership, not literal value:
 // a root_domain scope pulls in every subdomain / service / endpoint whose own
 // root_domain column equals it; an ip/cidr scope pulls in assets whose ip OR
-// IP-literal host falls inside the net. $1 is the task id. Agent/auto rows
-// (approved_by_operator=false) are coverage-only and never widen this read path.
+// IP-literal host falls inside the net, but only from the current task's own
+// ip/cidr grants (direct source network grants are not inherited). $1 is the
+// task id. Agent/auto rows (approved_by_operator=false) are coverage-only and
+// never widen this read path.
 // Unlike contextCoverageCTE it carries neither the fact-anchor union nor the
 // tested set — it is pure "in declared scope", independent of what has already
 // been touched. Used by the agent's list_assets so a query returns the task's
@@ -96,6 +155,7 @@ task_companies AS (
   JOIN context_tasks ctx ON ctx.task_id=ts.task_id
   WHERE ts.kind='company' AND ts.company_id IS NOT NULL AND ts.approved_by_operator=true
 ),
+` + contextDomainRowsApprovedCTE + `,
 scope_rows AS (
   SELECT ts.*
   FROM task_scope ts
@@ -117,7 +177,7 @@ scope_matches AS (
   UNION
   SELECT a.id, a.company_id
   FROM scope_rows ts JOIN assets a ON (ts.net >>= try_inet(a.ip) OR ts.net >>= try_inet(a.domain))
-  WHERE ts.kind IN ('ip','cidr')
+  WHERE ts.kind IN ('ip','cidr') AND ts.task_id = $1 AND ` + ipScopeAssetBelongsToContext + `
   UNION
   SELECT a.id, a.company_id
   FROM scope_rows ts JOIN assets a ON (
@@ -165,10 +225,13 @@ ORDER BY CASE WHEN ts.task_id=$1 THEN 0 ELSE 1 END, ts.id`, taskID)
 }
 
 // TaskCoverageWithSources computes one coverage view over the union of the
-// current task and its direct sources: source scopes and fact-anchored assets
-// extend the denominator, while fact anchors count as tested. Auto scope rows
-// count only under a declared domain or IP root (declaredScopeFilter), and an intent anchor
-// alone (insert_assets, asset_ids) no longer adds an asset. No row is copied.
+// current task and its direct sources: source domain/company/ICP scopes and
+// fact-anchored assets extend the denominator, while fact anchors count as
+// tested. IP/CIDR scope rows are applied only for the current task's own
+// grants, never inherited from a direct source. Auto scope rows count only
+// under a declared domain or IP root (declaredScopeFilter), and an intent
+// anchor alone (insert_assets, asset_ids) no longer adds an asset. No row is
+// copied.
 func (s *AssetStore) TaskCoverageWithSources(taskID int64) (*Coverage, error) {
 	cov := &Coverage{ByType: []CoverageByType{}}
 	_ = s.db.QueryRow(`WITH `+directTaskContextCTE+`
@@ -244,9 +307,10 @@ ORDER BY target.id LIMIT $`+limitPosition+` OFFSET $`+offsetPosition, pageArgs..
 
 // HostsByTaskWithSources resolves exact HTTP host candidates from assets that
 // are attached to, anchored by, or in scope for the current task or a direct
-// source. Traffic remains global and is not copied. This read helper must not be
-// used for destructive task cleanup; HostsByTask intentionally retains that
-// narrower, task-owned behavior.
+// source; direct source ip/cidr grants are not inherited. Traffic remains
+// global and is not copied. This read helper must not be used for destructive
+// task cleanup; HostsByTask intentionally retains that narrower, task-owned
+// behavior.
 func (s *AssetStore) HostsByTaskWithSources(taskID int64) ([]string, error) {
 	rows, err := s.db.Query(`WITH `+directTaskContextCTE+`,
 scope_rows AS (
@@ -254,6 +318,7 @@ scope_rows AS (
   FROM task_scope ts
   JOIN context_tasks ctx ON ctx.task_id=ts.task_id
 ),
+`+contextDomainRowsDeclaredCTE+`,
 context_assets AS (
   SELECT DISTINCT a.id
   FROM assets a
@@ -278,7 +343,7 @@ context_assets AS (
   UNION
   SELECT a.id
   FROM scope_rows ts JOIN assets a ON ts.net >>= try_inet(a.ip)
-  WHERE ts.kind IN ('ip','cidr')
+  WHERE ts.kind IN ('ip','cidr') AND ts.task_id = $1 AND `+ipScopeAssetBelongsToContext+`
   UNION
   SELECT a.id
   FROM scope_rows ts JOIN assets a ON (
