@@ -128,7 +128,8 @@ type kubeTask struct {
 	proxyPod     string
 	proxyUID     string
 	proxyIP      string // ClusterIP of the per-task proxy Service
-	proxyCreated int64  // the Service's creation time, which orders its ClusterIPs	// verified is set once this process has applied the task's policies and
+	proxyCreated int64  // the Service's creation time, which orders its ClusterIPs
+	// verified is set once this process has applied the task's policies and
 	// probed its network; adopted tasks (Recover) are re-checked on first use.
 	verified bool
 }
