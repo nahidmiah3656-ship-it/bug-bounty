@@ -420,7 +420,7 @@ func TestDiscoverGitDirsCoversSelectorAndOperand(t *testing.T) {
 	if err := os.WriteFile(cfg, []byte("[core]\n\tsshCommand = evil\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := NeutralizeHost(root, "git receive-pack --advertise-refs target.git", []string{"GIT_DIR="+safe}); err != nil {
+	if _, _, err := NeutralizeHost(root, "git receive-pack --advertise-refs target.git", []string{"GIT_DIR=" + safe}); err != nil {
 		t.Fatal(err)
 	}
 	body, err := os.ReadFile(cfg)
