@@ -461,3 +461,10 @@ func contains(ss []string, want string) bool {
 	}
 	return false
 }
+
+func TestScrubEnvDropsMalformedConfigParameters(t *testing.T) {
+	env := []string{gitConfigParametersEnv + "='user.name=Alex' 'user.email'='unterminated", "KEEP=1"}
+	if got := ScrubEnv(env); !slices.Equal(got, []string{"KEEP=1"}) {
+		t.Fatalf("ScrubEnv = %q, want only KEEP=1", got)
+	}
+}

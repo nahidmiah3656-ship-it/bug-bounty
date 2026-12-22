@@ -178,7 +178,7 @@ func dropKey(section, subsection, key, value string) bool {
 }
 
 var hostileGitEnvNames = []string{
-	"GIT_CONFIG_COUNT", "GIT_CONFIG_PARAMETERS", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
+	"GIT_CONFIG_COUNT", gitConfigParametersEnv, "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM",
 	"GIT_CONFIG", "GIT_CONFIG_NOSYSTEM",
 	"GIT_SSH", "GIT_SSH_COMMAND", "GIT_EXEC_PATH",
 	"GIT_COMMON_DIR", "GIT_EXTERNAL_DIFF", "GIT_PROXY_COMMAND",

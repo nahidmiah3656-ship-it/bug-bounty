@@ -136,3 +136,22 @@ func TestRealGitUploadPackWithSafeArgs(t *testing.T) {
 		t.Fatalf("git upload-pack: %v\n%s", err, text)
 	}
 }
+
+func TestRealGitKeepsAllowedInheritedConfigParameters(t *testing.T) {
+	git := gitBin(t)
+	dir := t.TempDir()
+	const inherited = `'user.name=Legacy' 'user.name'='Ada O'\''Neil'\!'' 'test.implicit'= 'test.empty'='' 'http.sslVerify'='false' 'http.https://example.invalid/?a=b.sslVerify'='false'`
+	env := ScrubEnv(append(realGitEnv(), gitConfigParametersEnv+"="+inherited))
+	env = append(env, EnvHost()...)
+
+	if got := runGit(t, git, env, "-C", dir, "config", "--get-all", "user.name"); strings.ReplaceAll(got, "\r\n", "\n") != "Legacy\nAda O'Neil!\n" {
+		t.Fatalf("inherited user.name = %q", got)
+	}
+	if got := runGit(t, git, env, "-C", dir, "config", "--type=bool", "--get", "test.implicit"); strings.TrimSpace(got) != "true" {
+		t.Fatalf("inherited implicit boolean = %q", got)
+	}
+	text := runGit(t, git, env, "-C", dir, "config", "--null", "--list")
+	if !strings.Contains(text, "test.empty\n\x00") || strings.Contains(text, "sslverify") {
+		t.Fatalf("inherited empty value or Git safety policy changed: %q", text)
+	}
+}

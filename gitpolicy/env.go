@@ -70,17 +70,85 @@ func nullConfig() string {
 	return NullConfig
 }
 
-// ScrubEnv drops environment entries that inject git config, replace the
-// helper directory, or run a pager/editor/askpass/proxy. GIT_DIR is kept: it
-// selects the repository, and that repository is neutralized before git runs.
+const gitConfigParametersEnv = "GIT_CONFIG_PARAMETERS"
+
+// ScrubEnv keeps only policy-allowed config parameters inherited from a parent
+// Git process. Other config and helper overrides are removed. GIT_DIR is kept
+// so the selected repository can be neutralized before Git opens it.
 func ScrubEnv(environ []string) []string {
 	out := make([]string, 0, len(environ))
 	for _, kv := range environ {
-		k, _, ok := strings.Cut(kv, "=")
-		if !ok || hostileGitEnv(k) {
+		key, value, ok := strings.Cut(kv, "=")
+		if !ok {
 			continue
 		}
-		out = append(out, kv)
+		if strings.EqualFold(key, gitConfigParametersEnv) {
+			if filtered := scrubConfigParameters(value); filtered != "" {
+				out = append(out, key+"="+filtered)
+			}
+		} else if !hostileGitEnv(key) {
+			out = append(out, kv)
+		}
 	}
 	return out
+}
+
+// scrubConfigParameters understands both Git's current 'key'='value' encoding
+// and the older 'key=value' form. Keep the original spelling of allowed entries
+// so quoting, multivalued keys, and implicit booleans reach the child intact.
+func scrubConfigParameters(parameters string) string {
+	const whitespace = " \t\r\n\v\f"
+	var kept []string
+	parameters = strings.TrimLeft(parameters, whitespace)
+	for parameters != "" {
+		key, tail, ok := cutGitConfigQuote(parameters)
+		if !ok {
+			return ""
+		}
+		var value string
+		if afterEquals, hasEquals := strings.CutPrefix(tail, "="); hasEquals {
+			tail = afterEquals
+			if strings.HasPrefix(tail, "'") {
+				value, tail, ok = cutGitConfigQuote(tail)
+				if !ok {
+					return ""
+				}
+			}
+		} else {
+			key, value, _ = strings.Cut(key, "=")
+		}
+		if key == "" || (tail != "" && !strings.ContainsRune(whitespace, rune(tail[0]))) {
+			return ""
+		}
+		if !hostileDotted(strings.ToLower(key), value) {
+			kept = append(kept, parameters[:len(parameters)-len(tail)])
+		}
+		parameters = strings.TrimLeft(tail, whitespace)
+	}
+	return strings.Join(kept, " ")
+}
+
+// cutGitConfigQuote reads one Git single-quoted field. Git quotes apostrophes
+// and exclamation marks by closing the quote, escaping the byte, and reopening.
+func cutGitConfigQuote(input string) (string, string, bool) {
+	inside, ok := strings.CutPrefix(input, "'")
+	if !ok {
+		return "", "", false
+	}
+	var value strings.Builder
+	for {
+		piece, tail, closed := strings.Cut(inside, "'")
+		if !closed {
+			return "", "", false
+		}
+		value.WriteString(piece)
+		if !strings.HasPrefix(tail, "\\") {
+			return value.String(), tail, true
+		}
+		if len(tail) < 3 || (tail[1] != '\'' && tail[1] != '!') || tail[2] != '\'' {
+			return "", "", false
+		}
+		value.WriteByte(tail[1])
+		inside = tail[3:]
+	}
 }
