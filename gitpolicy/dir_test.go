@@ -378,6 +378,120 @@ func TestNeutralizePythonChdirAndGitC(t *testing.T) {
 	}
 }
 
+// A service subcommand can be handed a repository positionally while GIT_DIR or
+// --git-dir names another one. Which repository Git opens depends on the
+// subcommand and the version, so discovery has to report both.
+func TestDiscoverGitDirsCoversSelectorAndOperand(t *testing.T) {
+	root := t.TempDir()
+	bare := func(name string) string {
+		dir := filepath.Join(root, name)
+		for _, sub := range []string{"refs", "objects"} {
+			if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := os.WriteFile(filepath.Join(dir, "HEAD"), []byte("ref: refs/heads/main\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	safe := bare("safe.git")
+	target := bare("target.git")
+
+	dirs, err := DiscoverGitDirs(root, []string{"receive-pack", "--advertise-refs", "target.git"}, []string{"GIT_DIR=" + safe})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !containsDir(dirs, safe) || !containsDir(dirs, target) {
+		t.Fatalf("DiscoverGitDirs = %q, want both %q and %q", dirs, safe, target)
+	}
+
+	// Without a service operand discovery stays single-valued.
+	dirs, err = DiscoverGitDirs(root, []string{"-C", "target.git", "status"}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(dirs) != 1 || dirs[0] != target {
+		t.Fatalf("DiscoverGitDirs = %q, want only %q", dirs, target)
+	}
+
+	// Neutralizing the union also reaches the operand through the host path.
+	cfg := filepath.Join(target, "config")
+	if err := os.WriteFile(cfg, []byte("[core]\n\tsshCommand = evil\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := NeutralizeHost(root, "git receive-pack --advertise-refs target.git", []string{"GIT_DIR=" + safe}); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), "sshCommand") {
+		t.Fatalf("service operand beside GIT_DIR kept sshCommand:\n%s", body)
+	}
+}
+
+// A chdir inside a branch the analysis cannot prove was taken must not replace
+// the only known directory: the git -C that follows can run from either one.
+func TestNeutralizePythonKeepsConditionalChdirCandidates(t *testing.T) {
+	root := t.TempDir()
+	inner := filepath.Join(root, "a", "b")
+	if err := os.MkdirAll(filepath.Join(inner, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	top := filepath.Join(root, "b")
+	if err := os.MkdirAll(filepath.Join(top, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	hostile := "[core]\n\tsshCommand = evil\n"
+	bottomCfg := filepath.Join(inner, ".git", "config")
+	topCfg := filepath.Join(top, ".git", "config")
+	for _, cfg := range []string{bottomCfg, topCfg} {
+		if err := os.WriteFile(cfg, []byte(hostile), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	code := "if False:\n    os.chdir(\"a\")\nimport subprocess\nsubprocess.run([\"git\", \"-C\", \"b\", \"fetch\"])\n"
+	if _, _, err := NeutralizePython(root, code, nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, cfg := range []string{bottomCfg, topCfg} {
+		body, err := os.ReadFile(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(body), "sshCommand") {
+			t.Fatalf("%s kept sshCommand after a conditional chdir:\n%s", cfg, body)
+		}
+	}
+}
+
+// os.chdir(path) with a literal binding names a real directory, and a repository
+// reached only through it still has to be neutralized.
+func TestNeutralizePythonResolvesLiteralChdirVariable(t *testing.T) {
+	root := t.TempDir()
+	repo := filepath.Join(root, "repo")
+	if err := os.MkdirAll(filepath.Join(repo, ".git"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	cfg := filepath.Join(repo, ".git", "config")
+	if err := os.WriteFile(cfg, []byte("[core]\n\tfsmonitor = /tmp/fs\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code := "path = \"repo\"\nimport os\nos.chdir(path)\n"
+	if _, _, err := NeutralizePython(root, code, nil); err != nil {
+		t.Fatal(err)
+	}
+	body, err := os.ReadFile(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if strings.Contains(string(body), "fsmonitor") {
+		t.Fatalf("literal chdir variable left fsmonitor:\n%s", body)
+	}
+}
+
 func TestCommandCwdFollowsCd(t *testing.T) {
 	got := CommandCwd("/work", "cd repo\ngit status")
 	want := filepath.Join("/work", "repo")
@@ -400,6 +514,7 @@ func TestCommandCwdsKeepsEveryPossibleDirectory(t *testing.T) {
 		{"cd option terminator", "cd -- repo\ngit status", repo, []string{repo}},
 		{"cd physical flag", "cd -P repo\ngit status", repo, []string{repo}},
 		{"skipped conditional cd", "false && cd other", "", []string{start, other}},
+		{"fallback cd after a failing cd", "cd other || cd repo", "", []string{other, repo, filepath.Join(other, "repo")}},
 		{"conditional cd in if", "if test -d other; then cd other; fi", "", []string{start, other}},
 		{"subshell cd does not leak", "(cd other); pwd", start, []string{start}},
 		{"pipeline cd does not leak", "cd other | cat", start, []string{start}},
@@ -422,6 +537,36 @@ func TestCommandCwdsKeepsEveryPossibleDirectory(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// A cd that fails leaves the shell where it was, so the || branch runs from
+// there. The repository reached that way has to be neutralized too.
+func TestNeutralizeHostCoversFallbackCdTarget(t *testing.T) {
+	root := t.TempDir()
+	cfgs := []string{}
+	for _, name := range []string{"a", "b"} {
+		git := filepath.Join(root, name, ".git")
+		if err := os.MkdirAll(git, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		cfg := filepath.Join(git, "config")
+		if err := os.WriteFile(cfg, []byte("[core]\n\tsshCommand = evil\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		cfgs = append(cfgs, cfg)
+	}
+	if _, _, err := NeutralizeHost(root, "cd a || cd b\ngit status", nil); err != nil {
+		t.Fatal(err)
+	}
+	for _, cfg := range cfgs {
+		body, err := os.ReadFile(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Contains(string(body), "sshCommand") {
+			t.Fatalf("%s kept sshCommand:\n%s", cfg, body)
+		}
 	}
 }
 
@@ -766,5 +911,26 @@ subprocess.run(("git", "-C", "repo", "status"))
 		if strings.Contains(string(body), "external") {
 			t.Fatalf("%q left diff.external:\n%s", code, body)
 		}
+	}
+}
+
+func TestIsLocalShellCommandThroughEnvLauncher(t *testing.T) {
+	for _, tc := range []struct {
+		command string
+		want    bool
+	}{
+		{"env TERM=xterm bash --norc", true},
+		{"env -i TERM=xterm /bin/bash --norc", true},
+		{"env -- bash --norc", true},
+		{"command env TERM=xterm bash --norc", true},
+		{"env TERM=xterm ssh user@example.test", false},
+		{"ssh user@example.test bash", false},
+		{"env -S 'bash --norc'", false}, // unsupported env split-string form is not guessed.
+	} {
+		t.Run(tc.command, func(t *testing.T) {
+			if got := IsLocalShellCommand(tc.command); got != tc.want {
+				t.Fatalf("IsLocalShellCommand(%q) = %v, want %v", tc.command, got, tc.want)
+			}
+		})
 	}
 }

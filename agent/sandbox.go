@@ -17,6 +17,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+	"unicode"
+	"unicode/utf8"
 
 	"github.com/Autumn-27/artex/db"
 	"github.com/Autumn-27/artex/gitpolicy"
@@ -595,7 +597,7 @@ func sessionIDFromResult(res actool.Result) string {
 // writes text, submit, keys, hex and paste in that order. A line is complete
 // only after Enter (submit, an enter key, or a 0x0d/0x0a byte); a later
 // fragment can therefore complete a command started by an earlier call.
-func foldShellInput(pending, text, paste string, submit bool, keys, hex []string) (script, next string, submitted bool) {
+func foldShellInput(pending, text, paste string, submit bool, keys, hex []string) (script, next string, submitted bool, err error) {
 	var b strings.Builder
 	complete := func() {
 		if pending != "" {
@@ -632,15 +634,38 @@ func foldShellInput(pending, text, paste string, submit bool, keys, hex []string
 			pending = ""
 		}
 	}
-	for _, h := range hex {
-		v := strings.ToLower(strings.TrimSpace(h))
-		v = strings.TrimPrefix(strings.TrimPrefix(v, "0x"), "0X")
-		if v == "0d" || v == "0a" {
-			complete()
+	hexText, err := localShellHexText(hex)
+	if err != nil {
+		return "", "", false, err
+	}
+	appendText(hexText)
+	pending += paste
+	return b.String(), pending, submitted, nil
+}
+
+// localShellHexText mirrors Norma's one-byte-per-element hex decoding, while
+// rejecting terminal controls that can edit or replace the line being
+// inspected (for example cursor movement, backspace, and Ctrl+C).
+func localShellHexText(items []string) (string, error) {
+	decoded := make([]byte, 0, len(items))
+	for _, item := range items {
+		value := strings.TrimPrefix(strings.ToLower(strings.TrimSpace(item)), "0x")
+		b, err := strconv.ParseUint(value, 16, 8)
+		if err != nil {
+			continue // Norma ignores malformed hex elements too.
+		}
+		decoded = append(decoded, byte(b))
+	}
+	if !utf8.Valid(decoded) {
+		return "", errors.New("hex input is not valid UTF-8")
+	}
+	text := string(decoded)
+	for _, r := range text {
+		if unicode.IsControl(r) && r != '\r' && r != '\n' {
+			return "", errors.New("hex input contains an unsupported terminal control")
 		}
 	}
-	pending += paste
-	return b.String(), pending, submitted
+	return text, nil
 }
 
 func (t *hostGitTool) Call(ctx context.Context, input json.RawMessage, tc *actool.ToolContext) (actool.Result, error) {
@@ -731,7 +756,11 @@ func (t *hostGitTool) callSend(ctx context.Context, input json.RawMessage, tc *a
 	var script, nextPending string
 	var submitted bool
 	if st != nil && st.localShell {
-		script, nextPending, submitted = foldShellInput(st.pending, in.Text, in.Paste, in.Submit, in.Keys, in.Hex)
+		var foldErr error
+		script, nextPending, submitted, foldErr = foldShellInput(st.pending, in.Text, in.Paste, in.Submit, in.Keys, in.Hex)
+		if foldErr != nil {
+			return actool.Errorf("Error: unsupported local shell input: " + foldErr.Error()), nil
+		}
 	}
 	restore, err := prepareHostGitDirs(ctx, tc, starts, script)
 	if err != nil {
@@ -741,7 +770,7 @@ func (t *hostGitTool) callSend(ctx context.Context, input json.RawMessage, tc *a
 		defer restore()
 	}
 	res, callErr := t.CoreTool.Call(ctx, input, tc)
-	if callErr == nil && st != nil && st.localShell {
+	if callErr == nil && !res.IsError && st != nil && st.localShell {
 		st.pending = nextPending
 		if submitted {
 			definite, candidates := gitpolicy.CommandCwds(starts, script)
@@ -794,7 +823,7 @@ func pruneHostShells(tc *actool.ToolContext, res actool.Result) {
 }
 
 // RecordGitIncident writes a runtime_incident when the panel itself stripped
-// hostile git config. The worker path records the wrapper's stderr instead.
+// hostile git config. Sandbox incidents come from the supervisor's structured response.
 func RecordGitIncident(ctx context.Context, removed []string, hooks bool) {
 	if len(removed) == 0 && !hooks {
 		return

@@ -21,7 +21,7 @@ func TestDockerRecoveredWorkerStartsAfterProxyReconciliation(t *testing.T) {
 		// it is replaced (see TestDockerReplacesWorkerCreatedWithAnotherPolicyMode).
 		m := map[string]string{
 			LabelManagedBy: ManagedByRunner, LabelTask: "t1", LabelComponent: component,
-			LabelLandlock: LandlockEnforce,
+			LabelLandlock: LandlockEnforce, LabelGitEnv: gitpolicy.EnvFingerprint(),
 		}
 		if component == ComponentWorker {
 			m[LabelGitEnv] = gitpolicy.EnvFingerprint()

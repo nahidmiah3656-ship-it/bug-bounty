@@ -18,13 +18,9 @@ import (
 // An empty path and a nil error means no repository is visible yet. A symlink
 // anywhere on the path is an error.
 func FindGitDir(cwd string, args []string, environ []string) (string, error) {
-	base, err := resolveNoFollow(cwd)
+	base, err := discoveryBase(cwd, args)
 	if err != nil {
-		if os.IsNotExist(err) {
-			base = filepath.Clean(cwd)
-		} else {
-			return "", err
-		}
+		return "", err
 	}
 	fromCmd := ""
 	limit := commandIndex(args)
@@ -34,17 +30,6 @@ func FindGitDir(cwd string, args []string, environ []string) (string, error) {
 	for i := 0; i < limit; i++ {
 		a := args[i]
 		switch {
-		case a == "-C" && i+1 < limit:
-			base, err = joinNoFollow(base, args[i+1])
-			if err != nil {
-				return "", err
-			}
-			i++
-		case strings.HasPrefix(a, "-C") && len(a) > 2:
-			base, err = joinNoFollow(base, a[2:])
-			if err != nil {
-				return "", err
-			}
 		case a == "--git-dir" && i+1 < limit:
 			fromCmd = args[i+1]
 			i++
@@ -67,27 +52,7 @@ func FindGitDir(cwd string, args []string, environ []string) (string, error) {
 		return resolveGit(p)
 	}
 	if operand := gitServiceOperand(args); operand != "" {
-		primary, err := joinNoFollow(base, operand)
-		if err != nil {
-			return "", err
-		}
-		if g, err := resolveGit(filepath.Join(primary, ".git")); err != nil || g != "" {
-			return g, err
-		}
-		if bare, err := isBareGitDir(primary); err != nil || bare {
-			return filepath.Clean(primary), err
-		}
-		suffixed, err := joinNoFollow(base, operand+".git")
-		if err != nil {
-			return "", err
-		}
-		if g, err := resolveGit(filepath.Join(suffixed, ".git")); err != nil || g != "" {
-			return g, err
-		}
-		if bare, err := isBareGitDir(suffixed); err != nil || bare {
-			return filepath.Clean(suffixed), err
-		}
-		return "", nil
+		return serviceOperandDir(base, operand)
 	}
 	dir := base
 	for {
@@ -109,6 +74,39 @@ func FindGitDir(cwd string, args []string, environ []string) (string, error) {
 		dir = parent
 	}
 	return "", nil
+}
+
+// discoveryBase is the directory Git works from after its global -C chain, with
+// every component resolved without following symlinks.
+func discoveryBase(cwd string, args []string) (string, error) {
+	base, err := resolveNoFollow(cwd)
+	if err != nil {
+		if !os.IsNotExist(err) {
+			return "", err
+		}
+		base = filepath.Clean(cwd)
+	}
+	limit := commandIndex(args)
+	if limit > len(args) {
+		limit = len(args)
+	}
+	for i := 0; i < limit; i++ {
+		a := args[i]
+		switch {
+		case a == "-C" && i+1 < limit:
+			base, err = joinNoFollow(base, args[i+1])
+			if err != nil {
+				return "", err
+			}
+			i++
+		case strings.HasPrefix(a, "-C") && len(a) > 2:
+			base, err = joinNoFollow(base, a[2:])
+			if err != nil {
+				return "", err
+			}
+		}
+	}
+	return base, nil
 }
 
 // gitServiceOperand returns the repository operand of the three Git service
@@ -139,6 +137,64 @@ func gitServiceOperand(args []string) string {
 		operand = arg
 	}
 	return operand
+}
+
+// serviceOperandDir resolves the repository a service subcommand is handed
+// positionally: the operand as named, then Git's ".git" suffix fallback.
+func serviceOperandDir(base, operand string) (string, error) {
+	primary, err := joinNoFollow(base, operand)
+	if err != nil {
+		return "", err
+	}
+	if g, err := resolveGit(filepath.Join(primary, ".git")); err != nil || g != "" {
+		return g, err
+	}
+	if bare, err := isBareGitDir(primary); err != nil || bare {
+		return filepath.Clean(primary), err
+	}
+	suffixed, err := joinNoFollow(base, operand+".git")
+	if err != nil {
+		return "", err
+	}
+	if g, err := resolveGit(filepath.Join(suffixed, ".git")); err != nil || g != "" {
+		return g, err
+	}
+	if bare, err := isBareGitDir(suffixed); err != nil || bare {
+		return filepath.Clean(suffixed), err
+	}
+	return "", nil
+}
+
+// DiscoverGitDirs lists every repository one git invocation can reach, most
+// likely first. FindGitDir resolves the repository the selector points at;
+// upload-pack, receive-pack and upload-archive also accept a repository as a
+// positional operand, and which of the two Git opens depends on the
+// subcommand, on whether the paths are local, and on the version. Guessing
+// would leave the other repository's configuration live, so the wrapper
+// neutralizes both. The result holds at most two entries.
+func DiscoverGitDirs(cwd string, args []string, environ []string) ([]string, error) {
+	primary, err := FindGitDir(cwd, args, environ)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]string, 0, 2)
+	if primary != "" {
+		out = append(out, primary)
+	}
+	if operand := gitServiceOperand(args); operand != "" {
+		base, err := discoveryBase(cwd, args)
+		if err != nil {
+			return nil, err
+		}
+		extra, err := serviceOperandDir(base, operand)
+		if err != nil {
+			return nil, err
+		}
+		if extra != "" && !containsDir(out, extra) {
+			out = append(out, extra)
+		}
+	}
+	return out, nil
 }
 
 func environValue(environ []string, key string) string {
@@ -580,22 +636,24 @@ func NeutralizeHost(workdir, command string, environ []string) (removed []string
 		if len(extraEnv) > 0 {
 			env = append(append([]string{}, environ...), extraEnv...)
 		}
-		g, ferr := FindGitDir(dir, args, env)
+		dirs, ferr := DiscoverGitDirs(dir, args, env)
 		if ferr != nil {
 			if err == nil {
 				err = ferr
 			}
 			return
 		}
-		if g == "" || seen[g] {
-			return
-		}
-		seen[g] = true
-		r, h, nerr := NeutralizeDir(g)
-		removed = append(removed, r...)
-		hooks = hooks || h
-		if nerr != nil && err == nil {
-			err = nerr
+		for _, g := range dirs {
+			if g == "" || seen[g] {
+				continue
+			}
+			seen[g] = true
+			r, h, nerr := NeutralizeDir(g)
+			removed = append(removed, r...)
+			hooks = hooks || h
+			if nerr != nil && err == nil {
+				err = nerr
+			}
 		}
 	}
 	if workdir != "" {
@@ -696,6 +754,12 @@ func pythonDirOps(code string) []pyDirOp {
 					}
 					if path, ok := pyJoinedStrings(arg); ok && path != "" {
 						ops = append(ops, pyDirOp{at: token.at, path: path, chdir: true})
+					} else if len(arg) == 1 && arg[0].kind == pyIdent {
+						// path = "repo"; os.chdir(path) - the binding was
+						// recorded as a literal, so the target is known.
+						if path := commands[arg[0].text]; path != "" {
+							ops = append(ops, pyDirOp{at: token.at, path: path, chdir: true})
+						}
 					}
 				}
 			}
@@ -1127,6 +1191,12 @@ func pythonGitTargets(dir string, args []string) []string {
 
 // NeutralizePython strips the working directory and any repository a Python
 // script names with os.chdir or git -C. The script itself is not executed.
+//
+// Control flow is not evaluated, so every directory the script could reach is
+// treated as reachable. A chdir inside a branch that never runs only costs a
+// redundant pass over an unrelated repository; treating it as definite instead
+// would resolve later "git -C" targets against the wrong parent and leave the
+// repository the script really uses unneutralized.
 func NeutralizePython(workdir, code string, environ []string) (removed []string, hooks bool, err error) {
 	note := func(r []string, h bool, nerr error) {
 		removed = append(removed, r...)
@@ -1137,18 +1207,29 @@ func NeutralizePython(workdir, code string, environ []string) (removed []string,
 	}
 	r, h, nerr := NeutralizeHost(workdir, "", environ)
 	note(r, h, nerr)
-	cwd := workdir
+	cwds := []string{workdir}
 	for _, op := range pythonDirOps(code) {
 		if op.chdir {
-			cwd = joinAbs(cwd, op.path)
-			r, h, nerr = NeutralizeHost(cwd, "", environ)
-			note(r, h, nerr)
+			for _, cwd := range append([]string(nil), cwds...) {
+				next := joinAbs(cwd, op.path)
+				if containsDir(cwds, next) {
+					continue
+				}
+				if len(cwds) < maxCwdCandidates {
+					cwds = append(cwds, next)
+				}
+				r, h, nerr = NeutralizeHost(next, "", environ)
+				note(r, h, nerr)
+			}
 			continue
 		}
 		// git -C resolves from the Python process's current directory and
-		// does not change it.
-		r, h, nerr = NeutralizeHost(joinAbs(cwd, op.path), "", environ)
-		note(r, h, nerr)
+		// does not change it, so it is checked from every directory the
+		// process could be in at that point.
+		for _, cwd := range cwds {
+			r, h, nerr = NeutralizeHost(joinAbs(cwd, op.path), "", environ)
+			note(r, h, nerr)
+		}
 	}
 	return removed, hooks, err
 }
@@ -1245,20 +1326,85 @@ func IsLocalShellCommand(command string) bool {
 	if err != nil {
 		return false
 	}
-	last := ""
+	var lastArgv []string
 	syntax.Walk(f, func(n syntax.Node) bool {
 		if call, ok := n.(*syntax.CallExpr); ok {
 			if argv := callArgv(call); len(argv) > 0 {
-				last = filepath.Base(argv[0])
+				lastArgv = argv
 			}
 		}
 		return true
 	})
+	last := localShellProgram(lastArgv)
 	switch last {
 	case "sh", "bash", "zsh", "dash", "ksh", "ash", "fish":
 		return true
 	}
 	return false
+}
+
+// localShellProgram unwraps transparent command launchers without treating
+// arbitrary interactive programs (such as ssh) as local shells.
+func localShellProgram(argv []string) string {
+	for len(argv) > 0 {
+		program := filepath.Base(argv[0])
+		switch program {
+		case "env":
+			argv = envCommand(argv[1:])
+		case "command", "nohup":
+			argv = argv[1:]
+		default:
+			return strings.TrimPrefix(program, "-")
+		}
+	}
+	return ""
+}
+
+// envCommand skips common env options and NAME=VALUE assignments, returning
+// the command env will exec. Unknown options are left unclassified rather than
+// guessed, which keeps remote and interactive sessions out of local parsing.
+func envCommand(args []string) []string {
+	for i := 0; i < len(args); {
+		arg := args[i]
+		switch {
+		case arg == "--":
+			return args[i+1:]
+		case arg == "-i", arg == "--ignore-environment":
+			i++
+		case arg == "-u", arg == "--unset", arg == "-C", arg == "--chdir", arg == "--argv0":
+			if i+1 >= len(args) {
+				return nil
+			}
+			i += 2
+		case strings.HasPrefix(arg, "--unset="), strings.HasPrefix(arg, "--chdir="), strings.HasPrefix(arg, "--argv0="):
+			i++
+		case strings.HasPrefix(arg, "-"):
+			if len(arg) > 2 && (strings.HasPrefix(arg, "-u") || strings.HasPrefix(arg, "-C")) {
+				i++
+				continue
+			}
+			return nil
+		case isEnvAssignment(arg):
+			i++
+		default:
+			return args[i:]
+		}
+	}
+	return nil
+}
+
+func isEnvAssignment(arg string) bool {
+	key, _, ok := strings.Cut(arg, "=")
+	if !ok || key == "" {
+		return false
+	}
+	for i, r := range key {
+		if (r >= 'a' && r <= 'z') || (r >= 'A' && r <= 'Z') || r == '_' || (i > 0 && r >= '0' && r <= '9') {
+			continue
+		}
+		return false
+	}
+	return true
 }
 
 type bashGitWalk struct {
@@ -1303,7 +1449,10 @@ func (w *bashGitWalk) cmd(cmd syntax.Command, in cwdSet) cwdSet {
 			// The right side runs only when the left side's status allows it,
 			// so the shell may stay where the left side left it.
 			afterX := w.stmt(c.X, in)
-			return unionCwds(afterX, w.stmt(c.Y, afterX))
+			// A failed left side can also leave the shell where it started -
+			// "cd a || cd b" runs the second cd from the start directory when
+			// "a" does not exist - so the right side is analyzed from both.
+			return unionCwds(afterX, w.stmt(c.Y, unionCwds(in, afterX)))
 		default:
 			return w.stmt(c.Y, w.stmt(c.X, in))
 		}

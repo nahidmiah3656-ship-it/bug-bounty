@@ -27,12 +27,12 @@ func run() int {
 	if helper := gitpolicy.HelperSubcommand(os.Args[0]); helper != "" {
 		args = append([]string{helper}, args...)
 	}
-	gitDir, err := gitpolicy.FindGitDir(cwd, args, os.Environ())
+	gitDirs, err := gitpolicy.DiscoverGitDirs(cwd, args, os.Environ())
 	if err != nil {
 		fmt.Fprintf(os.Stderr, "artex-git: %s\n", err.Error())
 		return 1
 	}
-	if gitDir != "" {
+	for _, gitDir := range gitDirs {
 		removed, hooks, nerr := gitpolicy.NeutralizeDir(gitDir)
 		// Keep the marker as a diagnostic. The runner records incidents only
 		// from the supervisor's separate structured preflight response.

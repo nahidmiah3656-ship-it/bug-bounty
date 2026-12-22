@@ -260,15 +260,20 @@ func neutralizeWorkerGit(argv []string) (*gitpolicy.Incident, error) {
 		return nil, err
 	}
 	command := shellCommand(argv)
-	removed, hooks, err := gitpolicy.NeutralizeHost(cwd, command, os.Environ())
-	// A direct `git -C other status` does not have a shell script for
-	// NeutralizeHost to inspect, so handle its selected repository explicitly.
+	environ := os.Environ()
+	removed, hooks, err := gitpolicy.NeutralizeHost(cwd, command, environ)
+	// A direct Git invocation can select repositories through its arguments.
 	if command == "" {
 		if i := launcherCommand(argv); i < len(argv) && isGitExecutable(argv[i]) {
-			gitDir, findErr := gitpolicy.FindGitDir(cwd, argv[i+1:], os.Environ())
+			args := argv[i+1:]
+			if helper := gitpolicy.HelperSubcommand(argv[i]); helper != "" {
+				args = append([]string{helper}, args...)
+			}
+			gitDirs, findErr := gitpolicy.DiscoverGitDirs(cwd, args, environ)
 			if findErr != nil && err == nil {
 				err = findErr
-			} else if gitDir != "" {
+			}
+			for _, gitDir := range gitDirs {
 				r, h, nerr := gitpolicy.NeutralizeDir(gitDir)
 				removed = append(removed, r...)
 				hooks = hooks || h
