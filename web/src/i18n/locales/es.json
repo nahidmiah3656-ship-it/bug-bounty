@@ -699,6 +699,7 @@
   "Decided by": "Decidido por",
   "Decision source": "Origen de la decisión",
   "declared": "declarado",
+  "target-supplied": "proporcionado por el objetivo",
   "Deepen": "Profundizar",
   "Deepen exploitation": "Profundizar la explotación",
   "Deepen intent #{id} has entered the task queue": "La intención de profundizar #{id} ha entrado en la cola de tareas",
@@ -3019,5 +3020,11 @@
   "Exact host": "Host exacto",
   "Session": "Sesión",
   "View session logs": "Ver registros de sesión",
-  "This session is unavailable.": "Esta sesión no está disponible."
+  "This session is unavailable.": "Esta sesión no está disponible.",
+  "Trap cleared; task resumed": "Trampa eliminada; tarea reanudada",
+  "Trap cleared; {count} trap(s) still pending": "Trampa eliminada; {count} trampa(s) sigue(n) pendiente(s)",
+  "Trap cleared; task queued": "Trampa eliminada; tarea en cola",
+  "Trap cleared": "Trampa eliminada",
+  "Artifact trap pending operator review": "Trampa de artefacto pendiente de revisión del operador",
+  "Clear trap and resume task": "Eliminar trampa y reanudar tarea"
 }

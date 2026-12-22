@@ -35,6 +35,7 @@ import (
 	"github.com/Autumn-27/artex/llmpool"
 	"github.com/Autumn-27/artex/llmrec"
 	"github.com/Autumn-27/artex/report"
+	"github.com/Autumn-27/artex/sandbox"
 	"github.com/Autumn-27/artex/server/perm"
 	"github.com/Autumn-27/artex/traffic"
 	"github.com/Autumn-27/norma/llm"
@@ -155,6 +156,9 @@ type Server struct {
 	chatCancel map[string]context.CancelCauseFunc
 	// Includes retest sandbox cleanup before shutdown.
 	conversationWG sync.WaitGroup
+	// Serializes terminal sandbox recheck+Delete against task/chat startup so an
+	// old deferred release cannot delete resources created for a successor.
+	sandboxReapMu sync.Map
 
 	// triggerQ buffers P3 trigger fires PER AGENT. A per-agent "pump" launches runs up
 	// to a concurrency limit derived from the agent's policy: serial → limit 1 (+ optional
@@ -245,6 +249,10 @@ func New(ctx context.Context, m *Manager, skillDir string, dataDir string, keyDi
 		provByProfile:  map[int64]*provEntry{},
 		taskAgents:     map[string]*taskAgentBundle{}, archiveWake: make(chan struct{}, 1),
 		loginLimit: newLoginLimiter(time.Now), pwdLimit: newLoginLimiter(time.Now)}
+	s.engine.cancelTaskChat = func(taskID string, cause error) {
+		s.cancelTaskChat(taskID, cause)
+	}
+	s.engine.artifactTrapPause = s.withArtifactTrapPause
 	if m != nil && m.stagnation != nil {
 		m.stagnation.setUnreachableHandler(func(ev traffic.TargetHealthEvent) {
 			s.pauseTaskForTargetHealth(ev)
@@ -426,6 +434,7 @@ func (s *Server) restoreTaskRuntimes() {
 	m := s.m
 	// reload tasks persisted on disk so the task list survives a restart, and
 	// restore persisted paused state (so a task paused before restart stays paused).
+	trapHold := map[string]bool{}
 	for _, t := range m.LoadExisting() {
 		if m.stagnation != nil {
 			m.stagnation.markStartupTask(t.ID)
@@ -446,9 +455,14 @@ func (s *Server) restoreTaskRuntimes() {
 		if lifecycle.Paused {
 			s.engine.Pause(t.ID, agent.AbortPausedOnReload)
 		}
+		// A report_trap that committed its hash but not a terminal status must
+		// not be started. Settle it here; a read error also holds the task.
+		if s.holdUnclearedReportTrap(t) {
+			trapHold[t.ID] = true
+		}
 		// Task-level timeout: start a deadline coordinator for every non-terminal task with a timeout, independent of the planner/worker
 		// loop — inactive tasks also get wrapped up on time after a restart (an already-passed deadline runs the wrap-up sequence immediately).
-		if !isTerminalStatus(lifecycle.Status) {
+		if !s.engine.isTaskTrapHeld(t.ID) && !isTerminalStatus(t.lifecycleSnapshot().Status) {
 			s.engine.startDeadlineCoordinator(s.ctx, t)
 		}
 	}
@@ -457,11 +471,57 @@ func (s *Server) restoreTaskRuntimes() {
 	// occupants without live loops, which could permanently block the persistent
 	// FIFO. Paused loops remain idle; queued tasks are admitted below as slots allow.
 	for _, t := range m.List() {
+		if trapHold[t.ID] || s.engine.isTaskTrapHeld(t.ID) {
+			continue
+		}
 		lifecycle := t.lifecycleSnapshot()
 		if !lifecycle.Queued && !isTerminalStatus(lifecycle.Status) {
+			unlockSandbox := s.lockTaskSandboxLifecycle(t.ID)
 			s.engine.Run(s.ctx, t)
+			unlockSandbox()
 		}
 	}
+}
+
+// holdUnclearedReportTrap is true when this task must not be resumed on
+// startup. A pending report_trap is settled to timeout/end_reason=trap first.
+// A database error fails closed.
+func (s *Server) holdUnclearedReportTrap(t *Task) bool {
+	if s == nil || s.m == nil || s.m.pg == nil || t == nil {
+		return false
+	}
+	n, err := strconv.ParseInt(t.ID, 10, 64)
+	if err != nil {
+		log.Printf("[trap] task %s: bad id, not resuming", t.ID)
+		s.engine.holdTaskTrap(t.ID)
+		s.engine.beginTrapStop(t.ID)
+		return true
+	}
+	pending, err := s.m.pg.TaskTrapPending(n)
+	if err != nil {
+		log.Printf("[trap] task %s: cannot read pending traps, not resuming: %v", t.ID, err)
+		s.engine.holdTaskTrap(t.ID)
+		s.engine.beginTrapStop(t.ID)
+		return true
+	}
+	if !pending {
+		return false
+	}
+	s.engine.holdTaskTrap(t.ID)
+	s.engine.beginTrapStop(t.ID)
+	var cleanupErr error
+	if s.engine.sandboxMode == sandbox.ModeRequired {
+		cleanupErr = s.engine.killSandboxTask(t.ID)
+	} else {
+		cleanupErr = s.engine.killLocalTask(t.ID)
+	}
+	if cleanupErr != nil {
+		log.Printf("[trap] task %s: startup containment cleanup failed: %v", t.ID, cleanupErr)
+	}
+	if _, serr := s.m.SetTaskStatusGuarded(t.ID, "timeout", db.EndReasonTrap); serr != nil {
+		log.Printf("[trap] task %s: pending trap but terminal settle failed, not resuming: %v", t.ID, serr)
+	}
+	return true
 }
 
 // Wait blocks until task and conversation runs (including sandbox cleanup),
@@ -1112,6 +1172,7 @@ func (s *Server) apiRoutes() *apiMux {
 	s.handle(mux, "PATCH /api/tasks/{id}/constraints/{cid}", perm.Authenticated, s.editConstraint)    // constraint management: edit a constraint
 	s.handle(mux, "DELETE /api/tasks/{id}/constraints/{cid}", perm.Authenticated, s.deleteConstraint) // constraint management: delete a constraint
 	s.handle(mux, "POST /api/tasks/{id}/control", perm.Authenticated, s.control)
+	s.handle(mux, "GET /api/tasks/{id}/traps", perm.Authenticated, s.listTaskTraps)
 	s.handle(mux, "POST /api/tasks/{id}/retarget", perm.Authenticated, s.retargetTaskHandler)
 	s.handle(mux, "POST /api/tasks/{id}/extend", perm.Authenticated, s.extendTaskHandler)
 	s.handle(mux, "DELETE /api/tasks/{id}/timeout", perm.Authenticated, s.clearTaskTimeoutHandler)
@@ -1614,7 +1675,9 @@ func (s *Server) setActive(w http.ResponseWriter, r *http.Request) {
 	// resume the engine for the opened task (idempotent — no-op if already running).
 	// Queued tasks: only set active for viewing; the engine is not started (the concurrency cap holds, reconcile fills freed slots).
 	if t, ok := s.m.Task(req.ID); ok && !t.lifecycleSnapshot().Queued {
+		unlockSandbox := s.lockTaskSandboxLifecycle(t.ID)
 		s.engine.Run(s.ctx, t)
+		unlockSandbox()
 	}
 	writeJSON(w, 200, map[string]any{"active": req.ID})
 }
@@ -1629,16 +1692,25 @@ func (s *Server) control(w http.ResponseWriter, r *http.Request) {
 	}
 	var req struct {
 		Action string `json:"action"`
+		TrapID int64  `json:"trap_id"`
+		Resume *bool  `json:"resume"`
 	}
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		writeErr(w, 400, err.Error())
 		return
 	}
-	if req.Action != "pause" && req.Action != "resume" && req.Action != "resume_planning" {
-		writeErr(w, 400, "action must be pause|resume|resume_planning")
+	if req.Action != "pause" && req.Action != "resume" && req.Action != "resume_planning" && req.Action != "clear_trap" {
+		writeErr(w, 400, "action must be pause|resume|resume_planning|clear_trap")
 		return
 	}
-	result, err := s.applyTaskControl(t, req.Action)
+	var result taskControlResult
+	var err error
+	if req.Action == "clear_trap" {
+		resume := req.Resume == nil || *req.Resume
+		result, err = s.clearTaskTrap(t, req.TrapID, resume)
+	} else {
+		result, err = s.applyTaskControl(t, req.Action)
+	}
 	if err != nil {
 		writeErr(w, 409, err.Error())
 		return
@@ -5378,13 +5450,16 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 	// Admission is serialized with deletion's chat cancellation. Mark every chat
 	// turn busy before its first activity/file write, including rule-mode turns.
 	// If deletion wins the race, the second barrier check rejects this request.
+	unlockSandbox := s.lockTaskSandboxLifecycle(t.ID)
 	s.chatMu.Lock()
 	if s.engine.IsDeleting(t.ID) {
 		s.chatMu.Unlock()
+		unlockSandbox()
 		return "", "", errTaskChatDeleting
 	}
 	if s.chatBusy[t.ID] {
 		s.chatMu.Unlock()
+		unlockSandbox()
 		return "", "", errTaskChatBusy
 	}
 	ctx, cancel := context.WithCancelCause(s.ctx)
@@ -5392,6 +5467,7 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 	s.chatBusy[t.ID] = true
 	s.chatCancel[t.ID] = cancel
 	s.chatMu.Unlock()
+	unlockSandbox()
 
 	// The turn belongs to whichever main-agent segment the user is chatting in (any
 	// segment is interactive, like the top-level chat conversations). Stamp every
@@ -5452,6 +5528,7 @@ func (s *Server) startTaskChat(t *Task, turn taskChatTurn) (mode, reply string, 
 			})
 			gctx = intercept.WithTargetScope(gctx, t.targetScope(intercept.DefaultTargetWaitBound))
 			gctx = s.engine.withTaskSandbox(gctx, t.ID)
+			gctx = s.withArtifactTrapPause(gctx, t)
 			s.engine.BeginLLMCall(t.ID)
 			out, err := ma.Chat(gctx, maTaskID, mainSeg, s.m.Assets(), t.Store, t.Goal, agentMsg, t.TargetGuard.Hooks(), emit, t.Notify, resume, t.NotifyGoal, t.NotifyHint)
 			s.engine.EndLLMCall(t.ID)

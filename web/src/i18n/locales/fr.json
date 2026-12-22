@@ -698,6 +698,7 @@
   "Decided at": "Décidé le",
   "Decided by": "Décidé par",
   "Decision source": "Source de la décision",
+  "target-supplied": "fourni par la cible",
   "declared": "déclaré",
   "Deepen": "Approfondir",
   "Deepen exploitation": "Approfondir l'exploitation",
@@ -3019,5 +3020,11 @@
   "Exact host": "Hôte exact",
   "Session": "Session",
   "View session logs": "Voir les journaux de session",
-  "This session is unavailable.": "Cette session n'est pas disponible."
+  "This session is unavailable.": "Cette session n'est pas disponible.",
+  "Trap cleared; task resumed": "Piège effacé ; tâche reprise",
+  "Trap cleared; {count} trap(s) still pending": "Piège effacé ; {count} piège(s) toujours en attente",
+  "Trap cleared; task queued": "Piège effacé ; tâche mise en file",
+  "Trap cleared": "Piège effacé",
+  "Artifact trap pending operator review": "Piège d’artefact en attente d’examen par l’opérateur",
+  "Clear trap and resume task": "Effacer le piège et reprendre la tâche"
 }

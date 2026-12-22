@@ -698,6 +698,7 @@
   "Decided at": "Thời điểm quyết định",
   "Decided by": "Người quyết định",
   "Decision source": "Nguồn quyết định",
+  "target-supplied": "do mục tiêu cung cấp",
   "declared": "đã khai báo",
   "Deepen": "Đào sâu",
   "Deepen exploitation": "Đào sâu khai thác",
@@ -3019,5 +3020,11 @@
   "Exact host": "Máy chủ chính xác",
   "Session": "Phiên",
   "View session logs": "Xem nhật ký phiên",
-  "This session is unavailable.": "Phiên này không khả dụng."
+  "This session is unavailable.": "Phiên này không khả dụng.",
+  "Trap cleared; task resumed": "Đã xóa bẫy; tác vụ đã tiếp tục",
+  "Trap cleared; {count} trap(s) still pending": "Đã xóa bẫy; {count} bẫy vẫn đang chờ",
+  "Trap cleared; task queued": "Đã xóa bẫy; tác vụ đã được xếp hàng",
+  "Trap cleared": "Đã xóa bẫy",
+  "Artifact trap pending operator review": "Bẫy tạo tác đang chờ người vận hành xem xét",
+  "Clear trap and resume task": "Xóa bẫy và tiếp tục tác vụ"
 }

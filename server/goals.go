@@ -42,6 +42,9 @@ func (s *Server) launchTask(t *Task, seedText string, seedFirstIntent bool) {
 }
 
 func (s *Server) startTaskEngine(t *Task) {
+	if s.engine.isTaskTrapHeld(t.ID) {
+		return
+	}
 	ctx := s.engine.execContextFor(s.ctx, t.ID)
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
@@ -80,7 +83,12 @@ func (s *Server) startTaskEngine(t *Task) {
 	if ctx.Err() != nil || s.engine.IsDeleting(t.ID) {
 		return
 	}
+	if s.engine.isTaskTrapHeld(t.ID) {
+		return
+	}
+	unlockSandbox := s.lockTaskSandboxLifecycle(t.ID)
 	s.engine.Run(s.ctx, t)
+	unlockSandbox()
 }
 
 func (s *Server) occupiesConcurrencySlot(t *Task) bool {
@@ -115,17 +123,21 @@ func (s *Server) runningTaskCount(excludeID string) int {
 // work. It atomically either starts the task or appends it to the persistent FIFO
 // queue. mode is bootstrap for a freshly-created task and resume otherwise.
 func (s *Server) admitTask(t *Task, mode string) (queued bool, err error) {
-	return s.admitTaskWhen(t, mode, false, false)
+	return s.admitTaskWhen(t, mode, false, false, false)
 }
 
 // admitPausedTask is the task-control resume path. The paused precondition is
 // checked under the same scheduler lock as admission so a concurrent pause,
 // dequeue or FIFO promotion cannot leave database and Engine state divergent.
 func (s *Server) admitPausedTask(t *Task) (queued bool, err error) {
-	return s.admitTaskWhen(t, "resume", true, false)
+	return s.admitTaskWhen(t, "resume", true, false, false)
 }
 
-func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeoutRevive bool) (queued bool, err error) {
+func (s *Server) admitTaskAfterTrapClear(t *Task, clearedHash string) (queued bool, err error) {
+	return s.admitTaskWhen(t, "resume", false, false, true, clearedHash)
+}
+
+func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeoutRevive, allowArtifactPause bool, allowedFactHashes ...string) (queued bool, err error) {
 	if t == nil {
 		return false, fmt.Errorf("task not found")
 	}
@@ -141,8 +153,27 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 	if !exists || current != t || s.engine.IsDeleting(t.ID) {
 		return false, fmt.Errorf("task is being deleted")
 	}
+	// trapTask holds this lock from before its stop/hold install through its
+	// commit and containment cleanup. Waiting here prevents admission from
+	// releasing a stop owned by a report that has not committed yet.
+	unlockContainment := s.engine.lockTrapContainment(t.ID)
+	defer unlockContainment()
+	if s.engine.isTaskTrapHeld(t.ID) {
+		pending, err := s.m.pg.TaskTrapPending(parseTaskIDForTrap(t.ID))
+		if err != nil {
+			return false, fmt.Errorf("task %s trap state is unavailable and cannot be admitted: %w", t.ID, err)
+		}
+		if pending {
+			return false, fmt.Errorf("task %s has a pending trap and cannot be admitted", t.ID)
+		}
+		s.engine.endTrapStop(t.ID)
+		s.engine.releaseTaskTrapHold(t.ID)
+	}
 	if t.localPauseIncomplete {
-		return false, errLocalPauseIncomplete
+		if cleanupErr := s.engine.pause(t.ID, agent.AbortArtifactTrap); cleanupErr != nil {
+			return false, fmt.Errorf("%w: %v", errLocalPauseIncomplete, cleanupErr)
+		}
+		t.localPauseIncomplete = false
 	}
 	if !s.engine.beginTaskOperation(t.ID) {
 		return false, fmt.Errorf("task is being deleted")
@@ -173,7 +204,31 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 			return false, err
 		}
 	}
+	if wasTerminal && s.engine.trapBlocksRevive(t.ID) {
+		return false, fmt.Errorf("task %s has a pending trap (an artifact was flagged malicious) and cannot be revived until an operator clears it", t.ID)
+	}
 	wasPaused := lifecycle.Paused || s.engine.IsPaused(t.ID)
+	if !requirePaused {
+		factPaused, err := s.m.pg.TaskHasFactArtifactTrap(parseTaskIDForTrap(t.ID))
+		if err != nil {
+			return false, fmt.Errorf("task %s artifact-trap pause state is unavailable: %w", t.ID, err)
+		}
+		if factPaused {
+			if !allowArtifactPause {
+				return false, fmt.Errorf("task %s is paused by an artifact trap and requires explicit operator resume", t.ID)
+			}
+			if len(allowedFactHashes) > 0 {
+				separate, err := s.m.pg.TaskHasFactArtifactTrapExceptHash(parseTaskIDForTrap(t.ID), allowedFactHashes[0])
+				if err != nil {
+					return false, fmt.Errorf("task %s artifact-trap provenance is unavailable: %w", t.ID, err)
+				}
+				if separate {
+					return false, fmt.Errorf("task %s has a separate fact-backed artifact pause that was not reviewed by this clearance", t.ID)
+				}
+			}
+		}
+	}
+	allowFactPause := requirePaused || allowArtifactPause
 	wasQueued := lifecycle.Queued
 	engineWasPaused := s.engine.IsPaused(t.ID)
 	enabled, limit := s.m.ConcurrencyLimit()
@@ -186,7 +241,7 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 	// status: a concurrent terminal transition must win instead of being silently
 	// reported as a successful follow-up admission.
 	if !wasTerminal && !wasPaused && !wasQueued && s.engine.Started(t.ID) && (!enabled || ready) {
-		if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, lifecycle.Status, false, "resume", false); err != nil {
+		if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, lifecycle.Status, false, "resume", false, allowFactPause); err != nil {
 			return false, err
 		}
 		s.startAdmittedTask(t, "resume")
@@ -220,7 +275,7 @@ func (s *Server) admitTaskWhen(t *Task, mode string, requirePaused, blockTimeout
 	if wasTerminal {
 		status = "running"
 	}
-	if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, status, shouldQueue, mode, wasQueued); err != nil {
+	if err := s.m.ApplyTaskAdmission(t.ID, lifecycle.Status, status, shouldQueue, mode, wasQueued, allowFactPause); err != nil {
 		if !engineWasPaused && !wasPaused && !wasQueued {
 			s.engine.Resume(t)
 		}
@@ -286,7 +341,9 @@ func (s *Server) startAdmittedTask(t *Task, mode string) {
 		}()
 		return
 	}
+	unlockSandbox := s.lockTaskSandboxLifecycle(t.ID)
 	s.engine.Run(s.ctx, t)
+	unlockSandbox()
 	s.engine.Resume(t)
 	// Run returns early for an already-started task. Explicitly ensure a timeout
 	// coordinator exists after resume; resetTimeoutRevival cleared the completed
@@ -329,7 +386,8 @@ func (s *Server) reconcileConcurrency() {
 	queued := []queuedTask{}
 	for _, task := range s.m.List() {
 		lifecycle := task.lifecycleSnapshot()
-		if lifecycle.Queued && !task.localPauseIncomplete && !isTerminalStatus(lifecycle.Status) {
+		if lifecycle.Queued && !task.localPauseIncomplete && !isTerminalStatus(lifecycle.Status) &&
+			!s.engine.isTaskTrapHeld(task.ID) {
 			queued = append(queued, queuedTask{task: task, lifecycle: lifecycle})
 		}
 	}
@@ -364,6 +422,9 @@ func (s *Server) reconcileConcurrency() {
 		}
 		task := entry.task
 		lifecycle := task.lifecycleSnapshot()
+		if s.engine.isTaskTrapHeld(task.ID) {
+			continue
+		}
 		// Keep FIFO order, but do not consume a concurrency slot for a task
 		// whose explicit chain/global provider is unavailable. It will be retried
 		// after the user configures or resets its LLM chain.
@@ -380,7 +441,7 @@ func (s *Server) reconcileConcurrency() {
 		if !s.engine.beginTaskOperation(task.ID) {
 			continue
 		}
-		if err := s.m.ApplyTaskAdmission(task.ID, lifecycle.Status, lifecycle.Status, false, mode, false); err != nil {
+		if err := s.m.ApplyTaskAdmission(task.ID, lifecycle.Status, lifecycle.Status, false, mode, false, false); err != nil {
 			s.engine.decInflight(task.ID)
 			continue
 		}
@@ -413,7 +474,7 @@ func (s *Server) reviveTaskFromAgent(t *Task) {
 	if t == nil {
 		return
 	}
-	if _, err := s.admitTaskWhen(t, "resume", false, true); err != nil {
+	if _, err := s.admitTaskWhen(t, "resume", false, true, false); err != nil {
 		log.Printf("[revive] task %s skipped automatic agent revival: %v", t.ID, err)
 	}
 }
