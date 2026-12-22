@@ -1297,6 +1297,16 @@ func resetPlannerTimer(timer *time.Timer, d time.Duration) {
 	timer.Reset(d)
 }
 
+// queueCompletionRetry queues the planning round that must follow a refused
+// completion (a goal reopened after the planner judged every goal met).
+// It runs after the post-round fingerprint store and invalidates that
+// fingerprint, so quiet mode cannot suppress the retry as an unchanged
+// edge while work is still in flight.
+func (e *Engine) queueCompletionRetry(t *Task) {
+	e.goalFP.Delete(t.ID)
+	t.Notify()
+}
+
 // quietSkipEdge reports whether an edge-triggered planning round should be
 // dropped (#79): the open-goal set is unchanged since the last completed round
 // AND active work exists (open or running intents). Fails open (false) on any
@@ -1415,9 +1425,11 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		if err == nil && !open {
 			t.drainTriggers() // discard accumulated done/finding triggers to avoid unbounded growth in long goalless sessions
 			if active, err := t.Store.HasActiveIntent(); err == nil && !active {
-				// Frontier drained and no running or paused intents → settle. Use the Guarded variant for
-				// the CAS, to avoid stepping on concurrent pause/delete/timeout-settlement state transitions.
-				if won, err := e.m.SetTaskStatusGuarded(t.ID, "done", ""); err != nil {
+				// Frontier drained and no running or paused intents → settle. The completion
+				// write rechecks the goals under lock, so a goal reopened after the
+				// HasOpenGoal read above (proof withdrawn) refuses the settle instead of
+				// landing done under an open goal; it also keeps first-terminal-wins.
+				if won, err := e.m.CompleteTaskIfGoalsSettled(t.ID); err != nil {
 					log.Printf("[goalless] task %s failed to settle into done: %v", t.ID, err)
 				} else if won {
 					summary := "All goals have been met, the direct-injected intents have finished executing, and the task is over"
@@ -1497,6 +1509,7 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 			}
 			t.Notify()
 		}
+		completionRetry := false
 		switch {
 		case err != nil && ectx.Err() == nil:
 			log.Printf("[planner] task %s planning error: %v", t.ID, err)
@@ -1504,8 +1517,19 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		case met:
 			log.Printf("[planner] task %s judged all goals met: %q", t.ID, reason)
 			// All goals met → persist the task state as done (the frontend DTO shows this terminal state first).
-			if err := e.m.SetTaskStatus(t.ID, "done"); err != nil {
+			// The write is fenced on the goals still being settled: a goal
+			// reopened after the planner read them as settled (for example
+			// its sole proof binding corrected to baseline) refuses the
+			// completion, and the workers must keep running for another
+			// planning round instead of being cancelled under an open goal.
+			won, err := e.m.CompleteTaskIfGoalsSettled(t.ID)
+			if err != nil {
 				log.Printf("[planner] task %s failed to persist completion: %v", t.ID, err)
+			}
+			if !won {
+				log.Printf("[planner] task %s completion refused: a goal reopened after the planner judged completion, planning another round", t.ID)
+				completionRetry = true
+				break
 			}
 			// Task judged complete → cancel the running workers at once: whatever their
 			// in-flight intents produce no longer matters. The next worker-loop pass claims
@@ -1519,6 +1543,9 @@ func (e *Engine) plannerLoop(ctx context.Context, t *Task) {
 		// tell "nothing changed" apart from "the plan input changed".
 		if fp, err := t.Store.OpenGoalFingerprint(); err == nil {
 			e.goalFP.Store(t.ID, fp)
+		}
+		if completionRetry {
+			e.queueCompletionRetry(t)
 		}
 		if ledger != nil && !ledger.State().Plan {
 			t.Notify() // this round crossed the budget: settle on the next round, not at the next heartbeat
