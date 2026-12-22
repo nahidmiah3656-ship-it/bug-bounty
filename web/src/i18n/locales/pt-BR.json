@@ -3019,5 +3019,13 @@
   "Exact host": "Host exato",
   "Session": "Sessão",
   "View session logs": "Ver registros da sessão",
-  "This session is unavailable.": "Esta sessão não está disponível."
+  "This session is unavailable.": "Esta sessão não está disponível.",
+  "Amazon Bedrock (AWS IAM)": "Amazon Bedrock (AWS IAM)",
+  "AWS credentials": "Credenciais da AWS",
+  "Bearer token": "Token bearer",
+  "Bedrock gateway": "Gateway do Bedrock",
+  "Gateway base URL (required)": "URL base do gateway (obrigatória)",
+  "Resolved from the AWS SDK default credential chain": "Resolvidas pela cadeia de credenciais padrão do AWS SDK",
+  "Bedrock Runtime endpoint (optional)": "Endpoint do Bedrock Runtime (opcional)",
+  "Uses AWS_REGION/AWS_PROFILE and the standard environment, shared-config, ECS, EC2, or IRSA credential chain. Role profiles and IRSA obtain temporary credentials through STS.": "Usa AWS_REGION/AWS_PROFILE e a cadeia de credenciais padrão do ambiente, da configuração compartilhada, do ECS, do EC2 ou do IRSA. Perfis de função e o IRSA obtêm credenciais temporárias por meio do STS."
 }
