@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Autumn-27/artex/gitpolicy"
 	"github.com/Autumn-27/artex/landlock"
 )
 
@@ -38,6 +39,10 @@ const (
 	// so a runner started with a different mode replaces the pod (and the
 	// interactive sessions it holds) instead of reusing a weaker one.
 	AnnotationLandlock = "artex.landlock"
+	// AnnotationGitEnv records the Git override environment a worker pod was
+	// created with, so a runner whose gitpolicy.Env() changed replaces the pod
+	// instead of reusing one without the current protections.
+	AnnotationGitEnv   = "artex.git_env"
 	kubeSATokenPath    = "/var/run/secrets/kubernetes.io/serviceaccount/token"
 	kubeSACAPath       = "/var/run/secrets/kubernetes.io/serviceaccount/ca.crt"
 	kubeSANSPath       = "/var/run/secrets/kubernetes.io/serviceaccount/namespace"
@@ -117,10 +122,13 @@ type kubeTask struct {
 	// workerLandlock is the policy mode the worker pod was created with, from
 	// its annotation (empty for a pod created before the annotation existed).
 	workerLandlock string
-	proxyPod       string
-	proxyUID       string
-	proxyIP        string // ClusterIP of the per-task proxy Service
-	proxyCreated   int64  // the Service's creation time, which orders its ClusterIPs
+	// workerGitEnv is the gitpolicy.Env fingerprint the worker pod was created
+	// with, from its annotation (empty for a pod created before it existed).
+	workerGitEnv string
+	proxyPod     string
+	proxyUID     string
+	proxyIP      string // ClusterIP of the per-task proxy Service
+	proxyCreated int64  // the Service's creation time, which orders its ClusterIPs
 	// verified is set once this process has applied the task's policies and
 	// probed its network; adopted tasks (Recover) are re-checked on first use.
 	verified bool
@@ -510,6 +518,7 @@ func (b *KubernetesBackend) Recover(ctx context.Context) (int, error) {
 		case ComponentWorker:
 			kt.workerPod, kt.workerUID = p.Metadata.Name, p.Metadata.UID
 			kt.workerLandlock = p.Metadata.Annotations[AnnotationLandlock]
+			kt.workerGitEnv = p.Metadata.Annotations[AnnotationGitEnv]
 		case ComponentProxy:
 			kt.proxyPod, kt.proxyUID = p.Metadata.Name, p.Metadata.UID
 			kt.scopeHash = p.Metadata.Annotations[AnnotationScope]
@@ -671,13 +680,19 @@ func workerBaseEnvWithCallToken(proxyIP, callToken string) [][2]string {
 		proxyURL = fmt.Sprintf("http://%s:%s@%s", CallTokenUser, callToken, proxyHostPort)
 	}
 	socksURL := "socks5h://" + net.JoinHostPort(proxyIP, strconv.Itoa(DefaultSocksPort))
-	return [][2]string{
+	base := [][2]string{
 		{"PATH", "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"},
 		{"HOME", "/home/exec"}, {"LANG", "C.UTF-8"}, {"TERM", "xterm"},
 		{"PYTHONPYCACHEPREFIX", WorkerPycachePrefix}, {"PYTHONDONTWRITEBYTECODE", "1"}, {"PYTHONNOUSERSITE", "1"},
+		{"GIT_EXEC_PATH", gitpolicy.ExecPath},
 		{"HTTP_PROXY", proxyURL}, {"HTTPS_PROXY", proxyURL}, {"ALL_PROXY", socksURL}, {"NO_PROXY", "localhost,127.0.0.1"},
 		{"http_proxy", proxyURL}, {"https_proxy", proxyURL}, {"all_proxy", socksURL}, {"no_proxy", "localhost,127.0.0.1"},
 	}
+	for _, kv := range gitpolicy.Env() {
+		k, v, _ := strings.Cut(kv, "=")
+		base = append(base, [2]string{k, v})
+	}
+	return base
 }
 
 func (b *KubernetesBackend) workerPodObj(name string, kt *kubeTask) map[string]any {
@@ -726,7 +741,7 @@ func (b *KubernetesBackend) workerPodObj(name string, kt *kubeTask) map[string]a
 	return map[string]any{
 		"apiVersion": "v1",
 		"kind":       "Pod",
-		"metadata":   b.meta(name, kt, ComponentWorker, map[string]string{AnnotationLandlock: b.LandlockMode()}),
+		"metadata":   b.meta(name, kt, ComponentWorker, map[string]string{AnnotationLandlock: b.LandlockMode(), AnnotationGitEnv: gitpolicy.EnvFingerprint()}),
 		"spec":       spec,
 	}
 }
@@ -1099,20 +1114,21 @@ func (b *KubernetesBackend) ensureTask(ctx context.Context, taskID string, scope
 	if err != nil {
 		return nil, err // the pods may be fine: fail this exec only
 	}
-	if kt.verified && kt.scopeHash == sh && kt.proxyIP != "" && proxyOK && workerOK && kt.workerLandlock == b.LandlockMode() {
+	if kt.verified && kt.scopeHash == sh && kt.proxyIP != "" && proxyOK && workerOK && kt.workerLandlock == b.LandlockMode() && kt.workerGitEnv == gitpolicy.EnvFingerprint() {
 		return kt, nil
 	}
 	kt.verified = false
 	// A scope change replaces both pods, so the probes run in a worker no command
 	// has touched (a hostile process in a used worker could fake them).
 	keep := kt.scopeHash == sh
-	keepWorker := keep && workerOK && kt.workerLandlock == b.LandlockMode()
+	keepWorker := keep && workerOK && kt.workerLandlock == b.LandlockMode() && kt.workerGitEnv == gitpolicy.EnvFingerprint()
 	if keep && !keepWorker && workerOK {
-		// The policy mode is part of the worker pod's contract: a pod created
-		// under another mode may hold background processes and interactive tmux
-		// sessions the current mode would not allow. Replace it; /workspace is
-		// the volume and survives.
-		log.Printf("[runner] task %s: replacing worker pod %s created with landlock=%q for configured %q", taskID, kt.workerPod, kt.workerLandlock, b.LandlockMode())
+		// The policy mode and Git override environment are part of the worker
+		// pod's contract: a pod created under another mode may hold background
+		// processes and interactive tmux sessions the current mode would not
+		// allow, and one without the current Git overrides runs commands without
+		// them. Replace it; /workspace is the volume and survives.
+		log.Printf("[runner] task %s: replacing worker pod %s created with landlock=%q git_env=%q for configured landlock=%q git_env=%q", taskID, kt.workerPod, kt.workerLandlock, kt.workerGitEnv, b.LandlockMode(), gitpolicy.EnvFingerprint())
 	}
 	if err := b.setupTask(ctx, kt, sh, keep && proxyOK, keepWorker, scopeDomains, scopeCIDRs, denyRules); err != nil {
 		// Leave nothing half-built behind, even when ctx was cancelled.
@@ -1131,6 +1147,7 @@ func (b *KubernetesBackend) ensureTask(ctx context.Context, taskID string, scope
 	}
 	kt.verified = true
 	kt.workerLandlock = b.LandlockMode()
+	kt.workerGitEnv = gitpolicy.EnvFingerprint()
 	b.setTask(taskID, kt)
 	return kt, nil
 }
@@ -1372,6 +1389,28 @@ func kubeExecArgv(req ExecRequest, proxyIP, landlockMode string) []string {
 	return append(out, req.Argv...)
 }
 
+func kubeGitPreflightArgv(req ExecRequest, proxyIP string) []string {
+	envList := make([]string, 0, len(req.Env))
+	for k, v := range req.Env {
+		envList = append(envList, k+"="+v)
+	}
+	sort.Strings(envList)
+	workdir := req.Workdir
+	if workdir == "" {
+		workdir = "/workspace"
+	}
+	out := append([]string{"/usr/bin/env", "-i", "-C", workdir}, envList...)
+	callToken := ""
+	if req.Capture != nil {
+		callToken = req.Capture.CallToken
+	}
+	for _, kv := range workerBaseEnvWithCallToken(proxyIP, callToken) {
+		out = append(out, kv[0]+"="+kv[1])
+	}
+	out = append(out, "/usr/local/bin/artex-exec-wrap", "--git-preflight", "--")
+	return append(out, req.Argv...)
+}
+
 // Exec runs req.Argv inside the task's worker pod through artex-exec-wrap.
 func (b *KubernetesBackend) Exec(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
 	if err := kubeTaskID(taskID); err != nil {
@@ -1392,6 +1431,24 @@ func (b *KubernetesBackend) Exec(ctx context.Context, taskID string, req ExecReq
 			return ExecResponse{ExitCode: 126, Stderr: err.Error(), DurationMS: time.Since(start).Milliseconds()}, nil
 		}
 		return ExecResponse{}, err
+	}
+	var incidents []gitpolicy.Incident
+	if needsGitPreflight(req.Argv) {
+		preflightCtx, cancelPreflight := context.WithTimeout(ctx, 30*time.Second)
+		stdoutPreflight, stderrPreflight, truncatedPreflight, preflightCode, preflightErr := b.podExec(preflightCtx, kt.workerPod, kubeGitPreflightArgv(req, kt.proxyIP), 1<<20)
+		cancelPreflight()
+		if preflightErr != nil {
+			return ExecResponse{}, errors.Join(preflightErr, b.killWorker(context.WithoutCancel(ctx), taskID, kt.workerUID))
+		}
+		if truncatedPreflight {
+			return ExecResponse{}, errors.Join(errors.New("git preflight output exceeded the limit"), b.killWorker(context.WithoutCancel(ctx), taskID, kt.workerUID))
+		}
+		if err := json.Unmarshal([]byte(stdoutPreflight), &incidents); err != nil {
+			return ExecResponse{}, errors.Join(fmt.Errorf("decode git preflight result: %w", err), b.killWorker(context.WithoutCancel(ctx), taskID, kt.workerUID))
+		}
+		if preflightCode != 0 {
+			return ExecResponse{ExitCode: preflightCode, Stderr: stderrPreflight, GitIncidents: incidents, DurationMS: time.Since(start).Milliseconds()}, nil
+		}
 	}
 	timeout := time.Duration(req.TimeoutMS) * time.Millisecond
 	execCtx, cancel := context.WithTimeout(ctx, timeout+12*time.Second)
@@ -1421,6 +1478,7 @@ func (b *KubernetesBackend) Exec(ctx context.Context, taskID string, req ExecReq
 		DurationMS:    time.Since(start).Milliseconds(),
 		ProxyHosts:    []string{kt.proxyIP},
 		ProxyRevision: kt.proxyCreated,
+		GitIncidents:  incidents,
 	}, b.LandlockMode()), nil
 }
 

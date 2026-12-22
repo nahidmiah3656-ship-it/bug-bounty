@@ -25,6 +25,8 @@ import (
 	"sync"
 	"sync/atomic"
 	"time"
+
+	"github.com/Autumn-27/artex/gitpolicy"
 )
 
 // DockerConfig configures the DockerBackend for artex-runner.
@@ -117,6 +119,10 @@ type taskContainers struct {
 	// reconcile a worker it never created.
 	workerLandlock  string
 	workerModeKnown bool
+	// workerGitEnv is the gitpolicy.Env fingerprint the worker container was
+	// created with, from its label (empty for a worker created before the label
+	// existed). A runner whose environment differs replaces the worker.
+	workerGitEnv    string
 	proxyID         string
 	netName         string
 	scopeHash       string
@@ -482,6 +488,7 @@ func (b *DockerBackend) Recover(ctx context.Context) (int, error) {
 			tc.workerCapture = c.Labels[labelCaptureCA] == "1"
 			tc.workerRecovered = true
 			tc.workerLandlock = c.Labels[LabelLandlock]
+			tc.workerGitEnv = c.Labels[LabelGitEnv]
 			tc.workerModeKnown = true
 		case ComponentProxy:
 			// Its scope and never-list are not known here, and a runner update
@@ -1602,6 +1609,21 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 		tc.workerExtraHosts = ""
 		tc.workerRecovered = false
 		tc.workerLandlock = ""
+		tc.workerGitEnv = ""
+	}
+	// The Git override environment is part of the worker's contract too: a
+	// worker created by a runner whose gitpolicy.Env() differed (including one
+	// that predates the marker) lacks the current protections. Replace it;
+	// /workspace survives.
+	if tc.workerID != "" && tc.workerModeKnown && tc.workerGitEnv != gitpolicy.EnvFingerprint() {
+		log.Printf("[runner] task %s: replacing worker %s created with git_env=%q for configured %q", taskID, tc.workerID, tc.workerGitEnv, gitpolicy.EnvFingerprint())
+		if err := b.removeContainer(ctx, tc.workerID); err != nil {
+			return nil, err
+		}
+		tc.workerID = ""
+		tc.workerExtraHosts = ""
+		tc.workerRecovered = false
+		tc.workerGitEnv = ""
 	}
 
 	if tc.scopeHash == sh && tc.proxyExtraHosts == extraHostsHash {
@@ -1791,6 +1813,7 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 			"PYTHONPYCACHEPREFIX=" + WorkerPycachePrefix,
 			"PYTHONDONTWRITEBYTECODE=1",
 			"PYTHONNOUSERSITE=1",
+			"GIT_EXEC_PATH=" + gitpolicy.ExecPath,
 			"HTTP_PROXY=" + proxyURL,
 			"HTTPS_PROXY=" + proxyURL,
 			"ALL_PROXY=" + socksURL,
@@ -1814,6 +1837,7 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 				LabelComponent: ComponentWorker,
 				LabelManagedBy: ManagedByRunner,
 				LabelLandlock:  b.LandlockMode(),
+				LabelGitEnv:    gitpolicy.EnvFingerprint(),
 			},
 			"HostConfig": map[string]any{
 				"ReadonlyRootfs": true,
@@ -1843,6 +1867,9 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 		if skills := b.workerSkillsBind(ctx); skills != "" {
 			hc := workerSpec["HostConfig"].(map[string]any)
 			hc["Binds"] = append(hc["Binds"].([]string), skills)
+		}
+		for _, kv := range gitpolicy.Env() {
+			workerSpec["Env"] = append(workerSpec["Env"].([]string), kv)
 		}
 		withCapture := b.cfg.CaptureUpstream != ""
 		if withCapture {
@@ -1879,6 +1906,7 @@ func (b *DockerBackend) ensureTaskStateCapture(ctx context.Context, tc *taskCont
 		tc.workerRecovered = false
 		tc.workerLandlock = b.LandlockMode()
 		tc.workerModeKnown = true
+		tc.workerGitEnv = gitpolicy.EnvFingerprint()
 	}
 
 	return tc, nil
@@ -1973,13 +2001,25 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 	if workerID == "" {
 		return ExecResponse{}, fmt.Errorf("%w: task %s worker was removed", ErrNotFound, taskID)
 	}
-
 	// Create the exec's working directory before we chdir into it. The container
 	// starts with only the task root (/workspace) mounted, so the per-intent run
 	// directory /workspace/i<intentID> is otherwise missing and the exec fails
 	// its chdir before the command ever runs. Created from inside the worker so
 	// it lands on the real mount.
 	b.ensureExecWorkdir(ctx, workerID, req.Workdir)
+
+	var incidents []gitpolicy.Incident
+	if needsGitPreflight(req.Argv) {
+		var preflightCode int
+		var preflightStderr string
+		incidents, preflightCode, preflightStderr, err = b.gitPreflight(ctx, workerID, req)
+		if err != nil {
+			return ExecResponse{}, err
+		}
+		if preflightCode != 0 {
+			return ExecResponse{ExitCode: preflightCode, Stderr: preflightStderr, GitIncidents: incidents}, nil
+		}
+	}
 
 	// The worker always asks for a policy; MCP containers below pass "" instead,
 	// which keeps the argv an administrator's older MCP image was built for.
@@ -1989,6 +2029,7 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 		replaced = replaced || gone
 		return err
 	}, b.LandlockMode())
+	resp.GitIncidents = incidents
 	// Read the address after the command: another exec may have recreated the
 	// proxy meanwhile, and the panel keeps the address of the last response.
 	tc.proxyMu.Lock()
@@ -2094,6 +2135,102 @@ func (b *DockerBackend) ensureExecWorkdir(ctx context.Context, workerID, workdir
 	if json.NewDecoder(insResp.Body).Decode(&ins) == nil && ins.ExitCode != nil && *ins.ExitCode != 0 {
 		log.Printf("[runner] ensure workdir %q: mkdir exited %d", workdir, *ins.ExitCode)
 	}
+}
+
+// gitPreflight asks the supervisor binary to neutralize Git metadata in a
+// dedicated exec before task-supplied argv starts. Its JSON stdout is therefore
+// a structured supervisor result; the later command's stdout and stderr remain
+// untrusted diagnostics.
+func (b *DockerBackend) gitPreflight(ctx context.Context, workerID string, req ExecRequest) ([]gitpolicy.Incident, int, string, error) {
+	preflightCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	envList := make([]string, 0, len(req.Env))
+	for k, v := range req.Env {
+		envList = append(envList, k+"="+v)
+	}
+	sort.Strings(envList)
+	argv := append([]string{"/usr/local/bin/artex-exec-wrap", "--git-preflight", "--"}, req.Argv...)
+	createResp, err := b.dockerDo(preflightCtx, http.MethodPost, "/containers/"+url.PathEscape(workerID)+"/exec", map[string]any{
+		"AttachStdout": true,
+		"AttachStderr": true,
+		"Tty":          false,
+		"User":         fmt.Sprintf("%d:%d", WorkerUID, WorkerGID),
+		"WorkingDir":   req.Workdir,
+		"Env":          envList,
+		"Cmd":          argv,
+	})
+	if err != nil {
+		return nil, 0, "", err
+	}
+	if createResp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(createResp.Body, 4096))
+		drainClose(createResp)
+		return nil, 0, "", fmt.Errorf("create git preflight exec: HTTP %d: %s", createResp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var created struct {
+		ID string `json:"Id"`
+	}
+	decodeErr := json.NewDecoder(createResp.Body).Decode(&created)
+	drainClose(createResp)
+	if decodeErr != nil {
+		return nil, 0, "", decodeErr
+	}
+
+	startResp, err := b.dockerExecStart(preflightCtx, created.ID)
+	if err != nil {
+		return nil, 0, "", err
+	}
+	if startResp.StatusCode != http.StatusOK && startResp.StatusCode != http.StatusSwitchingProtocols {
+		_ = startResp.Body.Close()
+		return nil, 0, "", fmt.Errorf("start git preflight exec: HTTP %d", startResp.StatusCode)
+	}
+	stdout, stderr, truncated, streamErr := demuxDockerStream(startResp.Body, 1<<20)
+	_ = startResp.Body.Close()
+	if streamErr != nil {
+		return nil, 0, "", streamErr
+	}
+	if truncated {
+		return nil, 0, "", errors.New("git preflight output exceeded the limit")
+	}
+
+	var result struct {
+		Running  *bool `json:"Running"`
+		ExitCode *int  `json:"ExitCode"`
+	}
+	delay := 5 * time.Millisecond
+	for {
+		inspectResp, inspectErr := b.dockerDo(preflightCtx, http.MethodGet, "/exec/"+url.PathEscape(created.ID)+"/json", nil)
+		if inspectErr != nil {
+			return nil, 0, "", inspectErr
+		}
+		if inspectResp.StatusCode != http.StatusOK {
+			status := inspectResp.StatusCode
+			drainClose(inspectResp)
+			return nil, 0, "", fmt.Errorf("inspect git preflight exec: HTTP %d", status)
+		}
+		result.Running, result.ExitCode = nil, nil
+		decodeErr = json.NewDecoder(inspectResp.Body).Decode(&result)
+		drainClose(inspectResp)
+		if decodeErr != nil {
+			return nil, 0, "", decodeErr
+		}
+		if result.Running != nil && !*result.Running && result.ExitCode != nil {
+			break
+		}
+		select {
+		case <-preflightCtx.Done():
+			return nil, 0, "", preflightCtx.Err()
+		case <-time.After(delay):
+			delay = min(delay*2, 250*time.Millisecond)
+		}
+	}
+
+	var incidents []gitpolicy.Incident
+	if err := json.Unmarshal([]byte(stdout), &incidents); err != nil {
+		return nil, 0, "", fmt.Errorf("decode git preflight result: %w", err)
+	}
+	return incidents, *result.ExitCode, stderr, nil
 }
 
 // containerAddr returns the container's address on netName and its start time
@@ -2422,6 +2559,7 @@ func (b *DockerBackend) clearWorkerID(tc *taskContainers, workerID string) {
 		cur.workerID = ""
 		cur.workerExtraHosts = ""
 		cur.workerRecovered = false
+		cur.workerGitEnv = ""
 	}
 	b.mu.Unlock()
 }
