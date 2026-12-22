@@ -6,6 +6,7 @@ import (
 	"os"
 	"strings"
 
+	"github.com/Autumn-27/artex/gitpolicy"
 	"github.com/Autumn-27/artex/landlock"
 )
 
@@ -245,12 +246,16 @@ type ExecCapture struct {
 
 // ExecResponse is the response body for POST /v1/tasks/{id}/exec.
 type ExecResponse struct {
-	ExitCode   int    `json:"exit_code"`
-	Stdout     string `json:"stdout"`
-	Stderr     string `json:"stderr"`
-	Truncated  bool   `json:"truncated"`
-	TimedOut   bool   `json:"timed_out"`
-	DurationMS int64  `json:"duration_ms"`
+	ExitCode int    `json:"exit_code"`
+	Stdout   string `json:"stdout"`
+	Stderr   string `json:"stderr"`
+	// GitIncidents are structured records produced by a supervisor-only
+	// preflight execution. The command's stdout and stderr are never parsed for
+	// these records because task output is untrusted.
+	GitIncidents []gitpolicy.Incident `json:"git_incidents,omitempty"`
+	Truncated    bool                 `json:"truncated"`
+	TimedOut     bool                 `json:"timed_out"`
+	DurationMS   int64                `json:"duration_ms"`
 	// ProxyHosts are the name and address the task's egress proxy answers on
 	// inside the task network: platform infrastructure, never a target.
 	ProxyHosts []string `json:"proxy_hosts,omitempty"`
@@ -259,6 +264,18 @@ type ExecResponse struct {
 	// which grows whenever its address can change. 0 (an older runner) means
 	// unknown.
 	ProxyRevision int64 `json:"proxy_revision,omitempty"`
+}
+
+// needsGitPreflight conservatively checks for literal Git references in argv.
+// A false positive only adds a cheap supervisor preflight; a false negative
+// cannot create a false incident because normal command output is never parsed.
+func needsGitPreflight(argv []string) bool {
+	for _, arg := range argv {
+		if strings.Contains(strings.ToLower(arg), "git") {
+			return true
+		}
+	}
+	return false
 }
 
 // KillResponse is the response body for POST /v1/tasks/{id}/kill.

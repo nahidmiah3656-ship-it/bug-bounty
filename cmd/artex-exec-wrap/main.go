@@ -26,6 +26,7 @@ package main
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
@@ -85,6 +86,9 @@ func main() {
 func run() int {
 	if len(os.Args) == 2 && os.Args[1] == "--init" {
 		return runInit()
+	}
+	if len(os.Args) > 1 && os.Args[1] == "--git-preflight" {
+		return runGitPreflight(os.Args[2:])
 	}
 	if len(os.Args) == 3 && os.Args[1] == "--kill-uid" {
 		uid, err := strconv.Atoi(strings.TrimSpace(os.Args[2]))
@@ -216,21 +220,74 @@ func runInit() int {
 // A second call on an already-clean repository does not rewrite the file.
 // A symlink is a failure: the command is not started.
 func neutralizeCwdGit(argv []string) error {
-	cwd, err := os.Getwd()
-	if err != nil {
-		return err
-	}
-	command := shellCommand(argv)
-	removed, hooks, err := gitpolicy.NeutralizeHost(cwd, command, os.Environ())
-	if len(removed) > 0 || hooks {
-		if line := gitpolicy.NewIncident(removed, hooks).Line(); line != "" {
+	incident, err := neutralizeWorkerGit(argv)
+	if incident != nil {
+		if line := incident.Line(); line != "" {
 			fmt.Fprintln(os.Stderr, line)
 		}
 	}
-	if err != nil {
-		return err
+	return err
+}
+
+// runGitPreflight is a supervisor-only operation invoked by the runner in a
+// separate exec, before it starts task-supplied argv. Its stdout is decoded by
+// the runner as structured supervisor data; ordinary command streams are never
+// parsed for incident markers.
+func runGitPreflight(args []string) int {
+	if len(args) < 2 || args[0] != "--" {
+		fmt.Fprintln(os.Stderr, "usage: artex-exec-wrap --git-preflight -- <argv...>")
+		return 2
 	}
-	return nil
+	incident, err := neutralizeWorkerGit(args[1:])
+	var incidents []gitpolicy.Incident
+	if incident != nil {
+		incidents = append(incidents, *incident)
+	}
+	if err := json.NewEncoder(os.Stdout).Encode(incidents); err != nil {
+		fmt.Fprintf(os.Stderr, "artex-exec-wrap: encode git preflight result: %s\n", err.Error())
+		return 1
+	}
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "artex-exec-wrap: %s\n", err.Error())
+		return 1
+	}
+	return 0
+}
+
+func neutralizeWorkerGit(argv []string) (*gitpolicy.Incident, error) {
+	cwd, err := os.Getwd()
+	if err != nil {
+		return nil, err
+	}
+	command := shellCommand(argv)
+	removed, hooks, err := gitpolicy.NeutralizeHost(cwd, command, os.Environ())
+	// A direct `git -C other status` does not have a shell script for
+	// NeutralizeHost to inspect, so handle its selected repository explicitly.
+	if command == "" {
+		if i := launcherCommand(argv); i < len(argv) && isGitExecutable(argv[i]) {
+			gitDir, findErr := gitpolicy.FindGitDir(cwd, argv[i+1:], os.Environ())
+			if findErr != nil && err == nil {
+				err = findErr
+			} else if gitDir != "" {
+				r, h, nerr := gitpolicy.NeutralizeDir(gitDir)
+				removed = append(removed, r...)
+				hooks = hooks || h
+				if nerr != nil && err == nil {
+					err = nerr
+				}
+			}
+		}
+	}
+	if len(removed) == 0 && !hooks {
+		return nil, err
+	}
+	incident := gitpolicy.NewIncident(removed, hooks)
+	return &incident, err
+}
+
+func isGitExecutable(path string) bool {
+	base := filepath.Base(path)
+	return base == "git" || base == "artex-git" || gitpolicy.HelperSubcommand(base) != ""
 }
 
 // shellCommand returns the -c script of a bash/sh invocation in argv, after

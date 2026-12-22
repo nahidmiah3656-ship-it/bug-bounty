@@ -2001,6 +2001,18 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 	if workerID == "" {
 		return ExecResponse{}, fmt.Errorf("%w: task %s worker was removed", ErrNotFound, taskID)
 	}
+	var incidents []gitpolicy.Incident
+	if needsGitPreflight(req.Argv) {
+		var preflightCode int
+		var preflightStderr string
+		incidents, preflightCode, preflightStderr, err = b.gitPreflight(ctx, workerID, req)
+		if err != nil {
+			return ExecResponse{}, err
+		}
+		if preflightCode != 0 {
+			return ExecResponse{ExitCode: preflightCode, Stderr: preflightStderr, GitIncidents: incidents}, nil
+		}
+	}
 
 	// The worker always asks for a policy; MCP containers below pass "" instead,
 	// which keeps the argv an administrator's older MCP image was built for.
@@ -2010,6 +2022,7 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 		replaced = replaced || gone
 		return err
 	}, b.LandlockMode())
+	resp.GitIncidents = incidents
 	// Read the address after the command: another exec may have recreated the
 	// proxy meanwhile, and the panel keeps the address of the last response.
 	tc.proxyMu.Lock()
@@ -2025,6 +2038,102 @@ func (b *DockerBackend) Exec(ctx context.Context, taskID string, req ExecRequest
 		err = fmt.Errorf("%w: %w", ErrWorkerReplaced, err)
 	}
 	return resp, err
+}
+
+// gitPreflight asks the supervisor binary to neutralize Git metadata in a
+// dedicated exec before task-supplied argv starts. Its JSON stdout is therefore
+// a structured supervisor result; the later command's stdout and stderr remain
+// untrusted diagnostics.
+func (b *DockerBackend) gitPreflight(ctx context.Context, workerID string, req ExecRequest) ([]gitpolicy.Incident, int, string, error) {
+	preflightCtx, cancel := context.WithTimeout(ctx, 30*time.Second)
+	defer cancel()
+
+	envList := make([]string, 0, len(req.Env))
+	for k, v := range req.Env {
+		envList = append(envList, k+"="+v)
+	}
+	sort.Strings(envList)
+	argv := append([]string{"/usr/local/bin/artex-exec-wrap", "--git-preflight", "--"}, req.Argv...)
+	createResp, err := b.dockerDo(preflightCtx, http.MethodPost, "/containers/"+url.PathEscape(workerID)+"/exec", map[string]any{
+		"AttachStdout": true,
+		"AttachStderr": true,
+		"Tty":          false,
+		"User":         fmt.Sprintf("%d:%d", WorkerUID, WorkerGID),
+		"WorkingDir":   req.Workdir,
+		"Env":          envList,
+		"Cmd":          argv,
+	})
+	if err != nil {
+		return nil, 0, "", err
+	}
+	if createResp.StatusCode >= 300 {
+		raw, _ := io.ReadAll(io.LimitReader(createResp.Body, 4096))
+		drainClose(createResp)
+		return nil, 0, "", fmt.Errorf("create git preflight exec: HTTP %d: %s", createResp.StatusCode, strings.TrimSpace(string(raw)))
+	}
+	var created struct {
+		ID string `json:"Id"`
+	}
+	decodeErr := json.NewDecoder(createResp.Body).Decode(&created)
+	drainClose(createResp)
+	if decodeErr != nil {
+		return nil, 0, "", decodeErr
+	}
+
+	startResp, err := b.dockerExecStart(preflightCtx, created.ID)
+	if err != nil {
+		return nil, 0, "", err
+	}
+	if startResp.StatusCode != http.StatusOK && startResp.StatusCode != http.StatusSwitchingProtocols {
+		_ = startResp.Body.Close()
+		return nil, 0, "", fmt.Errorf("start git preflight exec: HTTP %d", startResp.StatusCode)
+	}
+	stdout, stderr, truncated, streamErr := demuxDockerStream(startResp.Body, 1<<20)
+	_ = startResp.Body.Close()
+	if streamErr != nil {
+		return nil, 0, "", streamErr
+	}
+	if truncated {
+		return nil, 0, "", errors.New("git preflight output exceeded the limit")
+	}
+
+	var result struct {
+		Running  *bool `json:"Running"`
+		ExitCode *int  `json:"ExitCode"`
+	}
+	delay := 5 * time.Millisecond
+	for {
+		inspectResp, inspectErr := b.dockerDo(preflightCtx, http.MethodGet, "/exec/"+url.PathEscape(created.ID)+"/json", nil)
+		if inspectErr != nil {
+			return nil, 0, "", inspectErr
+		}
+		if inspectResp.StatusCode != http.StatusOK {
+			status := inspectResp.StatusCode
+			drainClose(inspectResp)
+			return nil, 0, "", fmt.Errorf("inspect git preflight exec: HTTP %d", status)
+		}
+		result.Running, result.ExitCode = nil, nil
+		decodeErr = json.NewDecoder(inspectResp.Body).Decode(&result)
+		drainClose(inspectResp)
+		if decodeErr != nil {
+			return nil, 0, "", decodeErr
+		}
+		if result.Running != nil && !*result.Running && result.ExitCode != nil {
+			break
+		}
+		select {
+		case <-preflightCtx.Done():
+			return nil, 0, "", preflightCtx.Err()
+		case <-time.After(delay):
+			delay = min(delay*2, 250*time.Millisecond)
+		}
+	}
+
+	var incidents []gitpolicy.Incident
+	if err := json.Unmarshal([]byte(stdout), &incidents); err != nil {
+		return nil, 0, "", fmt.Errorf("decode git preflight result: %w", err)
+	}
+	return incidents, *result.ExitCode, stderr, nil
 }
 
 // containerAddr returns the container's address on netName and its start time

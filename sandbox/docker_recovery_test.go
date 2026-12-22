@@ -8,6 +8,8 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+
+	"github.com/Autumn-27/artex/gitpolicy"
 )
 
 func TestDockerRecoveredWorkerStartsAfterProxyReconciliation(t *testing.T) {
@@ -17,10 +19,14 @@ func TestDockerRecoveredWorkerStartsAfterProxyReconciliation(t *testing.T) {
 	labels := func(component string) map[string]string {
 		// A worker created by this runner carries the policy mode; one without
 		// it is replaced (see TestDockerReplacesWorkerCreatedWithAnotherPolicyMode).
-		return map[string]string{
+		m := map[string]string{
 			LabelManagedBy: ManagedByRunner, LabelTask: "t1", LabelComponent: component,
 			LabelLandlock: LandlockEnforce,
 		}
+		if component == ComponentWorker {
+			m[LabelGitEnv] = gitpolicy.EnvFingerprint()
+		}
+		return m
 	}
 	var proxyStarted, workerStarted, oldProxyRemoved atomic.Bool
 	fake := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {

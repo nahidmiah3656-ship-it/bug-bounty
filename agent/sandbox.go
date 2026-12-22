@@ -247,7 +247,7 @@ func execInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 	}
 	resp, err := ex.Runner.Exec(ctx, info.TaskID, req)
 	if err == nil {
-		recordSandboxGitIncidents(ctx, argv, resp.Stderr)
+		recordSandboxGitIncidents(ctx, resp.GitIncidents)
 		recordSandboxProxy(info.TaskID, resp.ProxyRevision, resp.ProxyHosts...)
 	}
 	// A run deadline or task cancellation says nothing about runner health.
@@ -258,11 +258,11 @@ func execInSandbox(ctx context.Context, argv []string, workingDir string, timeou
 	return resp, err
 }
 
-func recordSandboxGitIncidents(ctx context.Context, argv []string, stderr string) {
-	if len(argv) < 3 || filepath.Base(argv[0]) != "bash" || argv[1] != "-c" {
-		return
-	}
-	for _, inc := range gitpolicy.IncidentsForCommand(argv[2], []byte(stderr)) {
+func recordSandboxGitIncidents(ctx context.Context, incidents []gitpolicy.Incident) {
+	for _, inc := range incidents {
+		if inc.Reason != "git_config_neutralized" {
+			continue
+		}
 		raw, err := json.Marshal(inc)
 		if err != nil {
 			continue

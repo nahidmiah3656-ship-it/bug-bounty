@@ -10,23 +10,22 @@ import (
 	"github.com/Autumn-27/artex/sandbox"
 )
 
-func TestSandboxGitIncidentUsesSeparateStderr(t *testing.T) {
+func TestSandboxGitIncidentRequiresSupervisorEvent(t *testing.T) {
 	line := gitpolicy.NewIncident([]string{"core.fsmonitor"}, false).Line()
 	var got []db.Activity
 	ctx := intercept.WithTaskContext(context.Background(), "1", "worker", func(a db.Activity) {
 		got = append(got, a)
 	})
-	argv := []string{"bash", "-c", "git status"}
-
-	resp := sandbox.ExecResponse{Stdout: line + "\n"}
-	recordSandboxGitIncidents(ctx, argv, resp.Stderr)
+	resp := sandbox.ExecResponse{Stdout: line + "\n", Stderr: line + "\n"}
+	// Worker text remains diagnostic even when it exactly matches the marker.
+	recordSandboxGitIncidents(ctx, resp.GitIncidents)
 	if len(got) != 0 {
-		t.Fatalf("stdout text produced a wrapper incident: %+v", got)
+		t.Fatalf("stderr-only marker produced a wrapper incident: %+v", got)
 	}
 
-	resp.Stderr = line + "\n"
-	recordSandboxGitIncidents(ctx, argv, resp.Stderr)
+	resp.GitIncidents = []gitpolicy.Incident{gitpolicy.NewIncident([]string{"core.fsmonitor"}, false)}
+	recordSandboxGitIncidents(ctx, resp.GitIncidents)
 	if len(got) != 1 || got[0].Kind != "runtime_incident" || got[0].Summary == "" {
-		t.Fatalf("separate wrapper stderr incident = %+v", got)
+		t.Fatalf("trusted supervisor incident = %+v", got)
 	}
 }

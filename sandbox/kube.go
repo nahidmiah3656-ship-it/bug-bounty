@@ -1389,6 +1389,28 @@ func kubeExecArgv(req ExecRequest, proxyIP, landlockMode string) []string {
 	return append(out, req.Argv...)
 }
 
+func kubeGitPreflightArgv(req ExecRequest, proxyIP string) []string {
+	envList := make([]string, 0, len(req.Env))
+	for k, v := range req.Env {
+		envList = append(envList, k+"="+v)
+	}
+	sort.Strings(envList)
+	workdir := req.Workdir
+	if workdir == "" {
+		workdir = "/workspace"
+	}
+	out := append([]string{"/usr/bin/env", "-i", "-C", workdir}, envList...)
+	callToken := ""
+	if req.Capture != nil {
+		callToken = req.Capture.CallToken
+	}
+	for _, kv := range workerBaseEnvWithCallToken(proxyIP, callToken) {
+		out = append(out, kv[0]+"="+kv[1])
+	}
+	out = append(out, "/usr/local/bin/artex-exec-wrap", "--git-preflight", "--")
+	return append(out, req.Argv...)
+}
+
 // Exec runs req.Argv inside the task's worker pod through artex-exec-wrap.
 func (b *KubernetesBackend) Exec(ctx context.Context, taskID string, req ExecRequest) (ExecResponse, error) {
 	if err := kubeTaskID(taskID); err != nil {
@@ -1409,6 +1431,24 @@ func (b *KubernetesBackend) Exec(ctx context.Context, taskID string, req ExecReq
 			return ExecResponse{ExitCode: 126, Stderr: err.Error(), DurationMS: time.Since(start).Milliseconds()}, nil
 		}
 		return ExecResponse{}, err
+	}
+	var incidents []gitpolicy.Incident
+	if needsGitPreflight(req.Argv) {
+		preflightCtx, cancelPreflight := context.WithTimeout(ctx, 30*time.Second)
+		stdoutPreflight, stderrPreflight, truncatedPreflight, preflightCode, preflightErr := b.podExec(preflightCtx, kt.workerPod, kubeGitPreflightArgv(req, kt.proxyIP), 1<<20)
+		cancelPreflight()
+		if preflightErr != nil {
+			return ExecResponse{}, errors.Join(preflightErr, b.killWorker(context.WithoutCancel(ctx), taskID, kt.workerUID))
+		}
+		if truncatedPreflight {
+			return ExecResponse{}, errors.Join(errors.New("git preflight output exceeded the limit"), b.killWorker(context.WithoutCancel(ctx), taskID, kt.workerUID))
+		}
+		if err := json.Unmarshal([]byte(stdoutPreflight), &incidents); err != nil {
+			return ExecResponse{}, errors.Join(fmt.Errorf("decode git preflight result: %w", err), b.killWorker(context.WithoutCancel(ctx), taskID, kt.workerUID))
+		}
+		if preflightCode != 0 {
+			return ExecResponse{ExitCode: preflightCode, Stderr: stderrPreflight, GitIncidents: incidents, DurationMS: time.Since(start).Milliseconds()}, nil
+		}
 	}
 	timeout := time.Duration(req.TimeoutMS) * time.Millisecond
 	execCtx, cancel := context.WithTimeout(ctx, timeout+12*time.Second)
@@ -1438,6 +1478,7 @@ func (b *KubernetesBackend) Exec(ctx context.Context, taskID string, req ExecReq
 		DurationMS:    time.Since(start).Milliseconds(),
 		ProxyHosts:    []string{kt.proxyIP},
 		ProxyRevision: kt.proxyCreated,
+		GitIncidents:  incidents,
 	}, b.LandlockMode()), nil
 }
 

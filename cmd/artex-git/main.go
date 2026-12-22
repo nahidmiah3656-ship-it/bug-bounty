@@ -34,8 +34,8 @@ func run() int {
 	}
 	if gitDir != "" {
 		removed, hooks, nerr := gitpolicy.NeutralizeDir(gitDir)
-		// This line is the wrapper's own stderr. A later command can print the
-		// same text; only a git invocation is treated as this incident.
+		// Keep the marker as a diagnostic. The runner records incidents only
+		// from the supervisor's separate structured preflight response.
 		if len(removed) > 0 || hooks {
 			if line := gitpolicy.NewIncident(removed, hooks).Line(); line != "" {
 				fmt.Fprintln(os.Stderr, line)
