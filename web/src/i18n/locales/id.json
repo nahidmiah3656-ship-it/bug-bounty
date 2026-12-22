@@ -3016,5 +3016,10 @@
   "{host}: no address was shown": "{host}: tidak ada alamat yang ditampilkan",
   "{host}: {addresses}": "{host}: {addresses}",
   "Checking this writes the exact host and the addresses already shown. Those rows stay until you withdraw them. The proxy may later connect to a new address for that name. The grant is not limited to the pin's port, and an address looked up after you click is not included.": "Mencentang ini menulis host persis dan alamat yang sudah ditampilkan. Baris itu tetap ada sampai Anda menariknya. Proksi nanti dapat tersambung ke alamat baru untuk nama itu. Izin ini tidak dibatasi port pin, dan alamat yang dicari setelah klik tidak ikut.",
-  "Exact host": "Host persis"
+  "Exact host": "Host persis",
+  "Token budget (optional)": "Batas token (opsional)",
+  "Turn budget (optional)": "Batas giliran (opsional)",
+  "Server default": "Bawaan server",
+  "Blank or 0 uses the server default for that field. You can only lower server limits. The task may start wrapping up early to reserve resources or if the next cycle is estimated to cost too much. If spending reaches a limit plus its reserve, running work may be canceled and the task may time out without a final verdict.": "Kolom kosong atau bernilai 0 menggunakan nilai bawaan server untuk kolom tersebut. Batas server hanya dapat diturunkan. Proses penyelesaian dapat dimulai lebih awal untuk menyisakan cadangan atau jika perkiraan biaya siklus berikutnya terlalu tinggi. Jika penggunaan mencapai batas ditambah cadangannya, pekerjaan yang sedang berjalan dapat dibatalkan dan tugas dapat kehabisan waktu tanpa keputusan akhir.",
+  "Budgets must be whole numbers of 0 or more. Leave a field blank to use the server default.": "Batas harus berupa bilangan bulat 0 atau lebih. Biarkan kolom kosong untuk memakai bawaan server."
 }

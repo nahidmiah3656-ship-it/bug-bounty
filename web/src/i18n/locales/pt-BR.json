@@ -3016,5 +3016,10 @@
   "{host}: no address was shown": "{host}: nenhum endereço foi mostrado",
   "{host}: {addresses}": "{host}: {addresses}",
   "Checking this writes the exact host and the addresses already shown. Those rows stay until you withdraw them. The proxy may later connect to a new address for that name. The grant is not limited to the pin's port, and an address looked up after you click is not included.": "Marcar isto grava o host exato e os endereços já mostrados. Essas linhas ficam até serem retiradas. O proxy pode depois ligar a um endereço novo desse nome. A permissão não se limita à porta do pin, e um endereço consultado depois do clique não entra.",
-  "Exact host": "Host exato"
+  "Exact host": "Host exato",
+  "Token budget (optional)": "Limite de tokens (opcional)",
+  "Turn budget (optional)": "Limite de turnos (opcional)",
+  "Server default": "Padrão do servidor",
+  "Blank or 0 uses the server default for that field. You can only lower server limits. The task may start wrapping up early to reserve resources or if the next cycle is estimated to cost too much. If spending reaches a limit plus its reserve, running work may be canceled and the task may time out without a final verdict.": "Cada campo em branco ou com valor 0 usa o padrão do servidor. Você só pode reduzir os limites do servidor. O encerramento pode começar mais cedo para reservar recursos ou se o custo estimado do próximo ciclo for alto demais. Se o consumo atingir um limite mais a reserva, o trabalho em andamento poderá ser cancelado e a tarefa poderá expirar sem parecer final.",
+  "Budgets must be whole numbers of 0 or more. Leave a field blank to use the server default.": "Os limites devem ser números inteiros iguais ou maiores que 0. Deixe um campo em branco para usar o padrão do servidor."
 }
